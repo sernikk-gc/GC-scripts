@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GC Drafts - Auto Scroll, Post & GeoDraft Bridge
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.1.2
+// @version      3.1.3
 // @description  Dodaje autoscroll listy draftow, kolejke logowania, automatyczne Favy, upload zdjec oraz bezposredni mostek z GeoDraft Studio (draft.geopyra.pl).
 // @author       sernikk (+GeoDraft Studio)
 // @match        https://draft.geopyra.pl/*
@@ -27,7 +27,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.1.2';
+  var SCRIPT_VERSION = '3.1.3';
 
   // Klucze kolejki i Favow (kompatybilne z GC-scripts v2.x)
   var QUEUE_KEY = 'gc_auto_post_queue_v1';
@@ -1311,143 +1311,174 @@
     var style = document.createElement('style');
     style.id = 'gc-drafts-auto-style';
     style.textContent = [
-      '#gc-auto-toolbar {',
+      '#gc-auto-panels {',
       '  display: flex !important;',
-      '  flex-wrap: wrap !important;',
-      '  align-items: center !important;',
-      '  gap: 10px !important;',
-      '  margin: 12px 0 14px 0 !important;',
-      '  padding: 10px 12px !important;',
-      '  background: #f8fafc !important;',
-      '  border: 1px solid #d5dce4 !important;',
-      '  border-radius: 6px !important;',
+      '  flex-direction: column !important;',
+      '  gap: 6px !important;',
+      '  margin: 10px 0 12px 0 !important;',
       '  box-sizing: border-box !important;',
       '}',
 
-      '#gc-auto-toolbar .gc-auto-btn {',
-      '  display: inline-flex !important;',
-      '  align-items: center !important;',
-      '  justify-content: center !important;',
-      '  gap: 6px !important;',
-      '  height: 36px !important;',
-      '  padding: 0 14px !important;',
-      '  border-radius: 5px !important;',
-      '  border: 1px solid transparent !important;',
-      '  font-family: inherit !important;',
-      '  font-size: 13px !important;',
-      '  font-weight: 600 !important;',
-      '  line-height: 1 !important;',
-      '  text-decoration: none !important;',
-      '  cursor: pointer !important;',
-      '  white-space: nowrap !important;',
-      '  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08) !important;',
-      '  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.08s ease !important;',
-      '}',
-      '#gc-auto-toolbar .gc-auto-btn:active:not(:disabled) { transform: translateY(1px) !important; }',
-      '#gc-auto-toolbar .gc-auto-btn:disabled { opacity: 0.55 !important; cursor: not-allowed !important; }',
-
-      '#gc-auto-toolbar .gc-auto-btn-utility {',
-      '  background: #334155 !important;',
-      '  border-color: #1e293b !important;',
-      '  color: #ffffff !important;',
-      '}',
-      '#gc-auto-toolbar .gc-auto-btn-utility:hover:not(:disabled) {',
-      '  background: #1e293b !important;',
-      '}',
-
-      '#gc-auto-toolbar .gc-auto-btn-fav {',
-      '  background: #e0f2fe !important;',
-      '  border-color: #0284c7 !important;',
-      '  color: #0369a1 !important;',
-      '}',
-      '#gc-auto-toolbar .gc-auto-btn-fav:hover:not(:disabled) {',
-      '  background: #bae6fd !important;',
-      '}',
-      '#gc-auto-toolbar .gc-auto-btn-fav.has-favs {',
-      '  background: #0284c7 !important;',
-      '  border-color: #0369a1 !important;',
-      '  color: #ffffff !important;',
-      '}',
-      '#gc-auto-toolbar .gc-auto-btn-fav.has-favs:hover:not(:disabled) {',
-      '  background: #0369a1 !important;',
-      '}',
-
-      '#gc-auto-toolbar .gc-auto-btn-photos {',
-      '  background: #ecfdf5 !important;',
-      '  border-color: #059669 !important;',
-      '  color: #065f46 !important;',
-      '}',
-      '#gc-auto-toolbar .gc-auto-btn-photos:hover:not(:disabled) {',
-      '  background: #d1fae5 !important;',
-      '}',
-      '#gc-auto-toolbar .gc-auto-btn-photos.has-photos {',
-      '  background: #3D6B59 !important;',
-      '  border-color: #2f5546 !important;',
-      '  color: #ffffff !important;',
-      '}',
-      '#gc-auto-toolbar .gc-auto-btn-photos.has-photos:hover:not(:disabled) {',
-      '  background: #2f5546 !important;',
-      '}',
-
-      '#gc-auto-toolbar .gc-auto-btn-primary {',
-      '  background: #d97706 !important;',
-      '  border-color: #b45309 !important;',
-      '  color: #ffffff !important;',
-      '}',
-      '#gc-auto-toolbar .gc-auto-btn-primary:hover:not(:disabled) {',
-      '  background: #b45309 !important;',
-      '}',
-
-      '#gc-auto-toolbar .gc-auto-btn-studio {',
-      '  background: #3D6B59 !important;',
-      '  border-color: #2f5546 !important;',
-      '  color: #ffffff !important;',
-      '}',
-      '#gc-auto-toolbar .gc-auto-btn-studio:hover:not(:disabled) {',
-      '  background: #2f5546 !important;',
-      '}',
-
-      '#gc-auto-toolbar.gc-auto-floating {',
+      '#gc-auto-panels.gc-auto-floating {',
       '  position: fixed !important;',
       '  bottom: 16px !important;',
       '  left: 16px !important;',
       '  z-index: 99999 !important;',
       '  margin: 0 !important;',
-      '  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.2) !important;',
+      '}',
+
+      '.gc-auto-bar {',
+      '  display: flex !important;',
+      '  flex-wrap: wrap !important;',
+      '  align-items: center !important;',
+      '  gap: 6px !important;',
+      '  margin: 0 !important;',
+      '  padding: 6px 8px !important;',
+      '  background: #fafbfc !important;',
+      '  border: 1px solid #e2e8f0 !important;',
+      '  border-radius: 6px !important;',
+      '  box-sizing: border-box !important;',
+      '}',
+
+      '#gc-auto-panels.gc-auto-floating .gc-auto-bar {',
+      '  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.14) !important;',
+      '}',
+
+      '.gc-auto-bar .gc-auto-btn {',
+      '  display: inline-flex !important;',
+      '  align-items: center !important;',
+      '  justify-content: center !important;',
+      '  gap: 5px !important;',
+      '  height: 28px !important;',
+      '  padding: 0 10px !important;',
+      '  border-radius: 5px !important;',
+      '  border: 1px solid #d1d5db !important;',
+      '  background: #ffffff !important;',
+      '  color: #374151 !important;',
+      '  font-family: inherit !important;',
+      '  font-size: 12px !important;',
+      '  font-weight: 500 !important;',
+      '  line-height: 1 !important;',
+      '  text-decoration: none !important;',
+      '  cursor: pointer !important;',
+      '  white-space: nowrap !important;',
+      '  box-shadow: none !important;',
+      '  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease !important;',
+      '}',
+      '.gc-auto-bar .gc-auto-btn:active:not(:disabled) { transform: translateY(0.5px) !important; }',
+      '.gc-auto-bar .gc-auto-btn:disabled { opacity: 0.45 !important; cursor: not-allowed !important; }',
+
+      '.gc-auto-bar .gc-auto-btn-utility {',
+      '  background: #ffffff !important;',
+      '  border-color: #cbd5e1 !important;',
+      '  color: #334155 !important;',
+      '}',
+      '.gc-auto-bar .gc-auto-btn-utility:hover:not(:disabled) {',
+      '  background: #f1f5f9 !important;',
+      '  border-color: #94a3b8 !important;',
+      '}',
+
+      '.gc-auto-bar .gc-auto-btn-fav {',
+      '  background: #ffffff !important;',
+      '  border-color: #d1d5db !important;',
+      '  color: #374151 !important;',
+      '}',
+      '.gc-auto-bar .gc-auto-btn-fav:hover:not(:disabled) {',
+      '  background: #f3f4f6 !important;',
+      '  border-color: #9ca3af !important;',
+      '}',
+      '.gc-auto-bar .gc-auto-btn-fav.has-favs {',
+      '  background: #f0f9ff !important;',
+      '  border-color: #7dd3fc !important;',
+      '  color: #0369a1 !important;',
+      '}',
+      '.gc-auto-bar .gc-auto-btn-fav.has-favs:hover:not(:disabled) {',
+      '  background: #e0f2fe !important;',
+      '  border-color: #38bdf8 !important;',
+      '}',
+
+      '.gc-auto-bar .gc-auto-btn-photos {',
+      '  background: #ffffff !important;',
+      '  border-color: #d1d5db !important;',
+      '  color: #374151 !important;',
+      '}',
+      '.gc-auto-bar .gc-auto-btn-photos:hover:not(:disabled) {',
+      '  background: #f3f4f6 !important;',
+      '  border-color: #9ca3af !important;',
+      '}',
+      '.gc-auto-bar .gc-auto-btn-photos.has-photos {',
+      '  background: #ecfdf5 !important;',
+      '  border-color: #6ee7b7 !important;',
+      '  color: #065f46 !important;',
+      '}',
+      '.gc-auto-bar .gc-auto-btn-photos.has-photos:hover:not(:disabled) {',
+      '  background: #d1fae5 !important;',
+      '  border-color: #34d399 !important;',
+      '}',
+
+      '.gc-auto-bar .gc-auto-btn-primary {',
+      '  background: #fffbeb !important;',
+      '  border-color: #f59e0b !important;',
+      '  color: #92400e !important;',
+      '}',
+      '.gc-auto-bar .gc-auto-btn-primary:hover:not(:disabled) {',
+      '  background: #fef3c7 !important;',
+      '  border-color: #d97706 !important;',
+      '}',
+
+      '.gc-auto-bar .gc-auto-btn-studio {',
+      '  background: #3D6B59 !important;',
+      '  border-color: #3D6B59 !important;',
+      '  color: #ffffff !important;',
+      '}',
+      '.gc-auto-bar .gc-auto-btn-studio:hover:not(:disabled) {',
+      '  background: #2f5546 !important;',
+      '  border-color: #2f5546 !important;',
+      '}',
+
+      '.gc-auto-bar .gc-auto-btn-danger {',
+      '  background: #ffffff !important;',
+      '  border-color: #e5c5c5 !important;',
+      '  color: #b91c1c !important;',
+      '}',
+      '.gc-auto-bar .gc-auto-btn-danger:hover:not(:disabled) {',
+      '  background: #fef2f2 !important;',
+      '  border-color: #ef4444 !important;',
+      '  color: #991b1b !important;',
       '}',
 
       '#gc-bridge-upload-banner {',
       '  width: 100% !important;',
       '  box-sizing: border-box !important;',
-      '  margin: 12px 0 12px 0 !important;',
-      '  padding: 12px 14px !important;',
+      '  margin: 10px 0 6px 0 !important;',
+      '  padding: 8px 12px !important;',
       '  background: #f0fdf4 !important;',
-      '  border: 1px solid #86efac !important;',
-      '  border-radius: 8px !important;',
+      '  border: 1px solid #bbf7d0 !important;',
+      '  border-radius: 6px !important;',
       '  color: #14532d !important;',
       '  font-family: system-ui, -apple-system, sans-serif !important;',
-      '  font-size: 13px !important;',
+      '  font-size: 12px !important;',
       '  display: flex !important;',
       '  flex-wrap: wrap !important;',
       '  align-items: center !important;',
       '  justify-content: space-between !important;',
-      '  gap: 10px !important;',
+      '  gap: 8px !important;',
       '}',
       '#gc-bridge-upload-banner button {',
-      '  height: 34px !important;',
-      '  padding: 0 12px !important;',
-      '  border-radius: 6px !important;',
-      '  border: 1px solid #2f5546 !important;',
+      '  height: 28px !important;',
+      '  padding: 0 10px !important;',
+      '  border-radius: 5px !important;',
+      '  border: 1px solid #3D6B59 !important;',
       '  background: #3D6B59 !important;',
       '  color: #ffffff !important;',
       '  font-size: 12px !important;',
-      '  font-weight: 600 !important;',
+      '  font-weight: 500 !important;',
       '  cursor: pointer !important;',
       '}',
       '#gc-bridge-upload-banner button.gc-bridge-clear-btn {',
-      '  background: transparent !important;',
-      '  border-color: #fca5a5 !important;',
-      '  color: #991b1b !important;',
+      '  background: #ffffff !important;',
+      '  border-color: #e5c5c5 !important;',
+      '  color: #b91c1c !important;',
       '}'
     ].join('\n');
     document.head.appendChild(style);
@@ -2567,10 +2598,10 @@
   }
 
   function placeBridgeBanner(banner) {
-    var toolbar = document.getElementById('gc-auto-toolbar');
-    if (toolbar && toolbar.parentNode && !toolbar.classList.contains('gc-auto-floating')) {
-      if (banner.parentNode !== toolbar.parentNode || banner.nextElementSibling !== toolbar) {
-        toolbar.parentNode.insertBefore(banner, toolbar);
+    var panels = document.getElementById('gc-auto-panels') || document.getElementById('gc-auto-toolbar');
+    if (panels && panels.parentNode && !panels.classList.contains('gc-auto-floating')) {
+      if (banner.parentNode !== panels.parentNode || banner.nextElementSibling !== panels) {
+        panels.parentNode.insertBefore(banner, panels);
       }
       return true;
     }
@@ -2708,9 +2739,35 @@
     }
   }
 
+  function findNativeDeleteAllButton() {
+    return (
+      document.querySelector('.draft-list-actions button.btn-delete[data-event-label="Delete All - Drafts"]') ||
+      document.querySelector('.draft-list-actions button.btn-delete') ||
+      document.querySelector('#draftsHub button.btn-delete[data-event-label="Delete All - Drafts"]')
+    );
+  }
+
+  function updateDeleteAllButtonState(btn) {
+    if (!btn || isToolbarBusy) return;
+    var nativeBtn = findNativeDeleteAllButton();
+    var canDelete = Boolean(nativeBtn && !nativeBtn.disabled);
+    btn.disabled = !canDelete;
+    btn.title = canDelete
+      ? 'Usun wszystkie drafty za pomoca wbudowanego okna potwierdzenia Geocaching.com'
+      : 'Brak draftow do usuniecia';
+  }
+
   function createToolbarElement() {
+    var panels = document.createElement('div');
+    panels.id = 'gc-auto-panels';
+
+    var studioBar = document.createElement('div');
+    studioBar.id = 'gc-studio-toolbar';
+    studioBar.className = 'gc-auto-bar';
+
     var bar = document.createElement('div');
     bar.id = 'gc-auto-toolbar';
+    bar.className = 'gc-auto-bar';
 
     // 1. Favy (GC Favorite Point)
     var favBtn = document.createElement('button');
@@ -2914,19 +2971,46 @@
       }
     });
 
+    // 5. Usun wszystkie drafty (wbudowana funkcja Geocaching.com)
+    var deleteAllBtn = document.createElement('button');
+    deleteAllBtn.id = 'gc-delete-all-drafts-btn';
+    deleteAllBtn.type = 'button';
+    deleteAllBtn.className = 'gc-auto-btn gc-auto-btn-danger';
+    deleteAllBtn.textContent = '✕ Usuń wszystkie drafty';
+    updateDeleteAllButtonState(deleteAllBtn);
+
+    deleteAllBtn.addEventListener('click', function () {
+      if (isToolbarBusy) return;
+      var nativeDeleteAll = findNativeDeleteAllButton();
+      if (!nativeDeleteAll || nativeDeleteAll.disabled) {
+        updateDeleteAllButtonState(deleteAllBtn);
+        alert('Brak draftow do usuniecia.');
+        return;
+      }
+      nativeDeleteAll.click();
+    });
+
+    studioBar.appendChild(sendToStudioBtn);
+    studioBar.appendChild(deleteAllBtn);
+
     bar.appendChild(favBtn);
     bar.appendChild(photosBtn);
     bar.appendChild(postBtn);
-    bar.appendChild(sendToStudioBtn);
-    return bar;
+
+    panels.appendChild(studioBar);
+    panels.appendChild(bar);
+    return panels;
   }
 
   function setToolbarDisabled(disabled) {
-    var bar = document.getElementById('gc-auto-toolbar');
-    if (!bar) return;
-    bar.querySelectorAll('button').forEach(function (b) {
+    var root = document.getElementById('gc-auto-panels') || document.getElementById('gc-auto-toolbar');
+    if (!root) return;
+    root.querySelectorAll('button').forEach(function (b) {
       b.disabled = disabled;
     });
+    if (!disabled) {
+      updateDeleteAllButtonState(document.getElementById('gc-delete-all-drafts-btn'));
+    }
   }
 
   function dockToolbarElement(bar) {
@@ -2963,22 +3047,23 @@
   function ensureToolbarMounted() {
     if (!isDraftsPage()) return;
 
-    var existing = document.getElementById('gc-auto-toolbar');
+    var existing = document.getElementById('gc-auto-panels');
     if (existing && existing.isConnected) {
       if (existing.classList.contains('gc-auto-floating') || !existing.closest('#draftsHub')) {
         dockToolbarElement(existing);
       }
       updateFavButtonAppearance(document.getElementById('gc-favs-config-btn'));
       updatePhotosButtonAppearance(document.getElementById('gc-photos-status-btn'));
+      updateDeleteAllButtonState(document.getElementById('gc-delete-all-drafts-btn'));
       return;
     }
 
-    var bar = createToolbarElement();
-    if (dockToolbarElement(bar)) return;
+    var panels = createToolbarElement();
+    if (dockToolbarElement(panels)) return;
 
-    bar.classList.add('gc-auto-floating');
+    panels.classList.add('gc-auto-floating');
     if (document.body) {
-      document.body.appendChild(bar);
+      document.body.appendChild(panels);
     }
   }
 
@@ -3012,7 +3097,7 @@
 
     root.addEventListener('click', function (ev) {
       var target = ev.target && ev.target.closest ? ev.target.closest('button, a') : null;
-      if (!target || target.closest('#gc-auto-toolbar, #gc-bridge-upload-banner')) return;
+      if (!target || target.closest('#gc-auto-panels, #gc-studio-toolbar, #gc-auto-toolbar, #gc-bridge-upload-banner')) return;
 
       var itemEl = target.closest('.draft-item, li[code^="GC"]');
       if (itemEl && (target.classList.contains('js-delete') || /delete|usun/i.test((target.title || '') + ' ' + (target.getAttribute('aria-label') || '') + ' ' + (target.className || '')))) {
