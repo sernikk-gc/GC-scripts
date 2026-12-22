@@ -1,12 +1,10 @@
 // ==UserScript==
 // @name         GC Drafts - Auto Scroll, Post & GeoDraft Bridge
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.1.1
+// @version      3.1.2
 // @description  Dodaje autoscroll listy draftow, kolejke logowania, automatyczne Favy, upload zdjec oraz bezposredni mostek z GeoDraft Studio (draft.geopyra.pl).
 // @author       sernikk (+GeoDraft Studio)
 // @match        https://draft.geopyra.pl/*
-// @match        http://localhost:3000/*
-// @match        https://*.run.app/*
 // @match        https://www.geocaching.com/account/drafts*
 // @match        https://www.geocaching.com/live/geocache/*/draft/*/compose*
 // @match        https://www.geocaching.com/geocache/*
@@ -29,7 +27,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.1.1';
+  var SCRIPT_VERSION = '3.1.2';
 
   // Klucze kolejki i Favow (kompatybilne z GC-scripts v2.x)
   var QUEUE_KEY = 'gc_auto_post_queue_v1';
@@ -49,10 +47,9 @@
   var PHOTO_UPLOADED_KEY = 'gc_auto_post_photo_uploaded_v1';
   var PHOTO_FAILED_KEY = 'gc_auto_post_photo_failed_v1';
 
-  // Klucze mostka odwrotnego (geocaching.com/account/drafts -> GeoDraft Studio)
-  var STUDIO_URL_KEY = 'geodraft_bridge_studio_url_v1';
+  // Klucze mostka odwrotnego (geocaching.com/account/drafts -> draft.geopyra.pl)
   var INCOMING_DRAFTS_KEY = 'geodraft_bridge_incoming_drafts_v1';
-  var DEFAULT_STUDIO_URL = 'https://draft.geopyra.pl/';
+  var STUDIO_URL = 'https://draft.geopyra.pl/';
 
   var EVT_PING = 'geodraft-bridge:ping';
   var EVT_READY = 'geodraft-bridge:ready';
@@ -62,6 +59,7 @@
 
   var host = window.location.hostname.toLowerCase();
   var isGeocaching = host === 'www.geocaching.com' || host.endsWith('.geocaching.com');
+  var isGeopyra = host === 'draft.geopyra.pl';
 
   function safeParse(raw) {
     if (typeof raw === 'string') {
@@ -120,30 +118,11 @@
   }
 
   // =========================================================================
-  // CZESC 1: STRONA GEODRAFT STUDIO (draft.geopyra.pl / localhost / preview)
+  // CZESC 1: STRONA GEODRAFT STUDIO (https://draft.geopyra.pl/)
   // =========================================================================
-  if (!isGeocaching) {
+  if (isGeopyra) {
     var pageSupportsReverseBridge = false;
     var fallbackBannerId = 'gc-bridge-incoming-fallback-banner';
-
-    // Zapamietaj adres GeoDraft Studio (tylko jesli strona to rzeczywiscie GeoDraft Studio)
-    var isKnownStudioHost =
-      host === 'draft.geopyra.pl' ||
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host.indexOf('ais-dev-') === 0 ||
-      host.indexOf('ais-pre-') === 0 ||
-      (document.title && document.title.toLowerCase().indexOf('geodraft') !== -1);
-
-    if (isKnownStudioHost) {
-      try {
-        var currentStudioUrl = window.location.origin + '/';
-        gmSetAsync(STUDIO_URL_KEY, currentStudioUrl);
-        GM_setValue(STUDIO_URL_KEY, currentStudioUrl);
-      } catch (e) {
-        // ignore
-      }
-    }
 
     var removeFallbackBanner = function () {
       var el = document.getElementById(fallbackBannerId);
@@ -480,6 +459,10 @@
 
     announceReady();
     notifyIncomingDraftsIfPending(true);
+    return;
+  }
+
+  if (!isGeocaching) {
     return;
   }
 
@@ -2126,26 +2109,6 @@
     };
   }
 
-  async function resolveStudioTargetUrl() {
-    var saved = '';
-    try {
-      saved = await gmGetAsync(STUDIO_URL_KEY, '');
-    } catch (e) {
-      saved = '';
-    }
-    if (!saved) {
-      try {
-        saved = GM_getValue(STUDIO_URL_KEY, '');
-      } catch (e) {
-        saved = '';
-      }
-    }
-    if (typeof saved === 'string' && /^https?:\/\//i.test(saved)) {
-      return saved;
-    }
-    return DEFAULT_STUDIO_URL;
-  }
-
   // --- SEKCJA 2: AUTO SCROLL + KOLEJKA LOGOWANIA ---
 
   function waitForWindowLoad() {
@@ -2929,18 +2892,17 @@
         }
 
         if (claimedByOpenTab) {
-          sendToStudioBtn.textContent = '✓ Przekazano (' + bundle.records.length + ') - wroc do GeoDraft Studio';
+          sendToStudioBtn.textContent = '✓ Przekazano (' + bundle.records.length + ') - wroc na draft.geopyra.pl';
           await sleep(2800);
           return;
         }
 
-        var targetUrl = await resolveStudioTargetUrl();
-        sendToStudioBtn.textContent = 'Otwieranie GeoDraft Studio (' + bundle.records.length + ')…';
+        sendToStudioBtn.textContent = 'Otwieranie draft.geopyra.pl (' + bundle.records.length + ')…';
 
         if (typeof GM_openInTab === 'function') {
-          GM_openInTab(targetUrl, { active: true, insert: true, setParent: true });
+          GM_openInTab(STUDIO_URL, { active: true, insert: true, setParent: true });
         } else {
-          window.open(targetUrl, '_blank', 'noopener');
+          window.open(STUDIO_URL, '_blank', 'noopener');
         }
       } catch (err) {
         console.error('[GC Drafts Auto] Blad przekazywania draftow do GeoDraft Studio:', err);
