@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GC Drafts - PGC Checker + Auto Scroll, Post & GeoDraft Bridge
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.0.3
+// @version      3.0.4
 // @description  Dodaje link Project-GC Challenge Checker, autoscroll listy draftow, kolejke logowania, automatyczne Favy, upload zdjec oraz bezposredni mostek z GeoDraft Studio (draft.geopyra.pl).
 // @author       sernikk (+GeoDraft Studio)
 // @match        https://draft.geopyra.pl/*
@@ -27,7 +27,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.0.3';
+  var SCRIPT_VERSION = '3.0.4';
   var CHECKER_BASE = 'https://project-gc.com/Challenges/';
 
   // Klucze kolejki i Favow (kompatybilne z GC-scripts v2.x)
@@ -1161,7 +1161,9 @@
       '}',
 
       '#gc-bridge-upload-banner {',
-      '  margin: 12px 0 16px 0 !important;',
+      '  width: 100% !important;',
+      '  box-sizing: border-box !important;',
+      '  margin: 12px 0 12px 0 !important;',
       '  padding: 12px 14px !important;',
       '  background: #f0fdf4 !important;',
       '  border: 1px solid #86efac !important;',
@@ -1718,6 +1720,42 @@
     return banner;
   }
 
+  function placeBridgeBanner(banner) {
+    var toolbar = document.getElementById('gc-auto-toolbar');
+    if (toolbar && toolbar.parentNode && !toolbar.classList.contains('gc-auto-floating')) {
+      if (banner.parentNode !== toolbar.parentNode || banner.nextElementSibling !== toolbar) {
+        toolbar.parentNode.insertBefore(banner, toolbar);
+      }
+      return true;
+    }
+
+    var actionsBar = queryFirst(SELECTORS.draftActionsBar);
+    if (actionsBar && actionsBar.parentNode) {
+      if (banner.parentNode !== actionsBar.parentNode || actionsBar.nextElementSibling !== banner) {
+        actionsBar.parentNode.insertBefore(banner, actionsBar.nextSibling);
+      }
+      return true;
+    }
+
+    var draftList = queryFirst(SELECTORS.draftList);
+    if (draftList && draftList.parentNode) {
+      if (banner.parentNode !== draftList.parentNode || banner.nextElementSibling !== draftList) {
+        draftList.parentNode.insertBefore(banner, draftList);
+      }
+      return true;
+    }
+
+    var hub = document.getElementById('draftsHub');
+    if (hub) {
+      if (banner.parentNode !== hub) {
+        hub.appendChild(banner);
+      }
+      return true;
+    }
+
+    return false;
+  }
+
   function ensureBridgeBannerMounted() {
     if (!isDraftsPage() || bridgeBannerDismissed) return;
     var manifest = loadManifestSync();
@@ -1735,17 +1773,12 @@
           detailEl.textContent = bridgeBannerStatusText;
         }
       }
+      placeBridgeBanner(existing);
       return;
     }
 
     var banner = createBridgeBannerElement(manifest);
-    var toolbar = document.getElementById('gc-auto-toolbar');
-    var hub = queryFirst(SELECTORS.draftsHub) || document.getElementById('Content') || document.body;
-    if (toolbar && toolbar.parentNode) {
-      toolbar.parentNode.insertBefore(banner, toolbar);
-    } else if (hub) {
-      hub.insertBefore(banner, hub.firstChild);
-    }
+    placeBridgeBanner(banner);
   }
 
   async function initDraftsUploadBridge() {
@@ -1994,35 +2027,52 @@
     });
   }
 
+  function dockToolbarElement(bar) {
+    var actionsBar = queryFirst(SELECTORS.draftActionsBar);
+    if (actionsBar && actionsBar.parentNode) {
+      bar.classList.remove('gc-auto-floating');
+      if (bar.parentNode !== actionsBar.parentNode) {
+        actionsBar.parentNode.insertBefore(bar, actionsBar.nextSibling);
+      }
+      return true;
+    }
+
+    var draftList = queryFirst(SELECTORS.draftList);
+    if (draftList && draftList.parentNode) {
+      bar.classList.remove('gc-auto-floating');
+      if (bar.parentNode !== draftList.parentNode) {
+        draftList.parentNode.insertBefore(bar, draftList);
+      }
+      return true;
+    }
+
+    var hub = document.getElementById('draftsHub');
+    if (hub) {
+      bar.classList.remove('gc-auto-floating');
+      if (bar.parentNode !== hub) {
+        hub.appendChild(bar);
+      }
+      return true;
+    }
+
+    return false;
+  }
+
   function ensureToolbarMounted() {
     if (!isDraftsPage()) return;
 
     var existing = document.getElementById('gc-auto-toolbar');
     if (existing && existing.isConnected) {
+      if (existing.classList.contains('gc-auto-floating') || !existing.closest('#draftsHub')) {
+        dockToolbarElement(existing);
+      }
       updateFavButtonAppearance(document.getElementById('gc-favs-config-btn'));
       updatePhotosButtonAppearance(document.getElementById('gc-photos-status-btn'));
       return;
     }
 
     var bar = createToolbarElement();
-
-    var actionsBar = queryFirst(SELECTORS.draftActionsBar);
-    if (actionsBar && actionsBar.parentNode) {
-      actionsBar.parentNode.insertBefore(bar, actionsBar.nextSibling);
-      return;
-    }
-
-    var draftList = queryFirst(SELECTORS.draftList);
-    if (draftList && draftList.parentNode) {
-      draftList.parentNode.insertBefore(bar, draftList);
-      return;
-    }
-
-    var hub = queryFirst(SELECTORS.draftsHub);
-    if (hub) {
-      hub.appendChild(bar);
-      return;
-    }
+    if (dockToolbarElement(bar)) return;
 
     bar.classList.add('gc-auto-floating');
     if (document.body) {
