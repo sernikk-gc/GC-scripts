@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GC Drafts - Auto Scroll, Post & GeoDraft Bridge
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.0.6
+// @version      3.1.0
 // @description  Dodaje autoscroll listy draftow, kolejke logowania, automatyczne Favy, upload zdjec oraz bezposredni mostek z GeoDraft Studio (draft.geopyra.pl).
 // @author       sernikk (+GeoDraft Studio)
 // @match        https://draft.geopyra.pl/*
@@ -27,7 +27,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.0.6';
+  var SCRIPT_VERSION = '3.1.0';
 
   // Klucze kolejki i Favow (kompatybilne z GC-scripts v2.x)
   var QUEUE_KEY = 'gc_auto_post_queue_v1';
@@ -47,10 +47,16 @@
   var PHOTO_UPLOADED_KEY = 'gc_auto_post_photo_uploaded_v1';
   var PHOTO_FAILED_KEY = 'gc_auto_post_photo_failed_v1';
 
+  // Klucze mostka odwrotnego (geocaching.com/account/drafts -> GeoDraft Studio)
+  var STUDIO_URL_KEY = 'geodraft_bridge_studio_url_v1';
+  var INCOMING_DRAFTS_KEY = 'geodraft_bridge_incoming_drafts_v1';
+  var DEFAULT_STUDIO_URL = 'https://draft.geopyra.pl/';
+
   var EVT_PING = 'geodraft-bridge:ping';
   var EVT_READY = 'geodraft-bridge:ready';
   var EVT_REQUEST = 'geodraft-bridge:request';
   var EVT_RESPONSE = 'geodraft-bridge:response';
+  var EVT_INCOMING_DRAFTS = 'geodraft-bridge:incoming-drafts';
 
   var host = window.location.hostname.toLowerCase();
   var isGeocaching = host === 'www.geocaching.com' || host.endsWith('.geocaching.com');
@@ -115,15 +121,40 @@
   // CZESC 1: STRONA GEODRAFT STUDIO (draft.geopyra.pl / localhost / preview)
   // =========================================================================
   if (!isGeocaching) {
+    // Zapamietaj adres GeoDraft Studio, zeby przycisk na geocaching.com otwieral wlasciwa instancje
+    try {
+      var currentStudioUrl = window.location.origin + '/';
+      gmSetAsync(STUDIO_URL_KEY, currentStudioUrl);
+      GM_setValue(STUDIO_URL_KEY, currentStudioUrl);
+    } catch (e) {
+      // ignore
+    }
+
     var announceReady = function () {
       document.dispatchEvent(
         new CustomEvent(EVT_READY, {
           detail: JSON.stringify({
             version: SCRIPT_VERSION,
-            capabilities: ['drafts-upload', 'favorites', 'photos', 'auto-post-queue']
+            capabilities: ['drafts-upload', 'favorites', 'photos', 'auto-post-queue', 'gc-to-studio']
           })
         })
       );
+    };
+
+    var notifyIncomingDraftsIfPending = async function () {
+      try {
+        var raw = await gmGetAsync(INCOMING_DRAFTS_KEY, '');
+        var parsed = safeParse(raw);
+        if (parsed && parsed.transferId && typeof parsed.visitsText === 'string') {
+          document.dispatchEvent(
+            new CustomEvent(EVT_INCOMING_DRAFTS, {
+              detail: JSON.stringify(parsed)
+            })
+          );
+        }
+      } catch (e) {
+        // ignore
+      }
     };
 
     var reply = function (requestId, ok, data, error) {
@@ -136,6 +167,17 @@
 
     document.addEventListener(EVT_PING, function () {
       announceReady();
+      notifyIncomingDraftsIfPending();
+    });
+
+    window.addEventListener('focus', function () {
+      notifyIncomingDraftsIfPending();
+    });
+
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) {
+        notifyIncomingDraftsIfPending();
+      }
     });
 
     document.addEventListener(EVT_REQUEST, async function (ev) {
@@ -143,6 +185,33 @@
       if (!req || !req.requestId || !req.action) return;
 
       try {
+        if (req.action === 'pull-incoming-drafts') {
+          var rawIncoming = await gmGetAsync(INCOMING_DRAFTS_KEY, '');
+          var parsedIncoming = safeParse(rawIncoming);
+          if (parsedIncoming && parsedIncoming.transferId && typeof parsedIncoming.visitsText === 'string') {
+            reply(req.requestId, true, parsedIncoming);
+          } else {
+            reply(req.requestId, true, null);
+          }
+          return;
+        }
+
+        if (req.action === 'ack-incoming-drafts') {
+          var ackId = req.payload && req.payload.transferId;
+          var currentRaw = await gmGetAsync(INCOMING_DRAFTS_KEY, '');
+          var currentParsed = safeParse(currentRaw);
+          if (!ackId || !currentParsed || currentParsed.transferId === ackId) {
+            await gmDeleteAsync(INCOMING_DRAFTS_KEY);
+            try {
+              GM_deleteValue(INCOMING_DRAFTS_KEY);
+            } catch (e) {
+              // ignore
+            }
+          }
+          reply(req.requestId, true, { acked: true });
+          return;
+        }
+
         if (req.action === 'push-photo') {
           var p = req.payload || {};
           if (!p.storageKey || !p.base64) throw new Error('Brak danych zdjecia.');
@@ -223,6 +292,7 @@
     });
 
     announceReady();
+    notifyIncomingDraftsIfPending();
     return;
   }
 
@@ -1010,7 +1080,7 @@
       if (favFailed.length > 0) {
         lines.push('Nie udalo sie przyznac Fav (' + favFailed.length + '):');
         favFailed.forEach(function (item) {
-          lines.push('• ' + item.gc + ' — ' + item.reason);
+          lines.push('• ' + item.gc + ' - ' + item.reason);
         });
         console.warn('[GC Drafts Auto] Lista nieudanych Favow:', favFailed);
       }
@@ -1039,7 +1109,7 @@
       if (photoFailed.length > 0) {
         lines.push('Bledy zdjec (' + photoFailed.length + '):');
         photoFailed.forEach(function (item) {
-          lines.push('• ' + item.gc + ' — ' + item.reason);
+          lines.push('• ' + item.gc + ' - ' + item.reason);
         });
         console.warn('[GC Drafts Auto] Lista nieudanych zdjec:', photoFailed);
       }
@@ -1158,6 +1228,15 @@
       '  background: #b45309 !important;',
       '}',
 
+      '#gc-auto-toolbar .gc-auto-btn-studio {',
+      '  background: #3D6B59 !important;',
+      '  border-color: #2f5546 !important;',
+      '  color: #ffffff !important;',
+      '}',
+      '#gc-auto-toolbar .gc-auto-btn-studio:hover:not(:disabled) {',
+      '  background: #2f5546 !important;',
+      '}',
+
       '#gc-auto-toolbar.gc-auto-floating {',
       '  position: fixed !important;',
       '  bottom: 16px !important;',
@@ -1231,6 +1310,653 @@
     GM_setValue(FAVS_KEY, next);
     gmSetAsync(FAVS_KEY, next);
     updateFavButtonAppearance(document.getElementById('gc-favs-config-btn'));
+  }
+
+  // --- SEKCJA 1B: EKSPORT DRAFTOW Z /account/drafts DO GEODRAFT STUDIO ---
+
+  var capturedApiDraftsByGuid = {};
+  var capturedApiDraftsList = [];
+  var discoveredDraftsApiUrl = '';
+  var draftsNetworkCaptureInstalled = false;
+
+  var LOG_TYPE_ID_MAP = {
+    2: 'Found it',
+    3: "Didn't find it",
+    4: 'Write note',
+    7: 'Needs Archived',
+    9: 'Will Attend',
+    10: 'Attended',
+    11: 'Webcam Photo Taken',
+    45: 'Needs Maintenance',
+    46: 'Owner Maintenance'
+  };
+
+  function normalizeGcLogType(rawType, rawId) {
+    var numId = typeof rawId === 'number' ? rawId : (typeof rawType === 'number' ? rawType : parseInt(String(rawId || ''), 10));
+    if (!isNaN(numId) && LOG_TYPE_ID_MAP[numId]) {
+      return LOG_TYPE_ID_MAP[numId];
+    }
+
+    var text = '';
+    if (rawType && typeof rawType === 'object') {
+      if (typeof rawType.id === 'number' && LOG_TYPE_ID_MAP[rawType.id]) {
+        return LOG_TYPE_ID_MAP[rawType.id];
+      }
+      if (typeof rawType.wptLogTypeId === 'number' && LOG_TYPE_ID_MAP[rawType.wptLogTypeId]) {
+        return LOG_TYPE_ID_MAP[rawType.wptLogTypeId];
+      }
+      text = String(rawType.name || rawType.text || rawType.type || '');
+    } else if (rawType !== null && rawType !== undefined) {
+      text = String(rawType);
+    }
+
+    var s = text.toLowerCase().trim();
+    if (!s) return 'Found it';
+
+    var idMatch = s.match(/(?:logtype|log-type|type)[-_]?(\d{1,2})\b/);
+    if (idMatch && LOG_TYPE_ID_MAP[parseInt(idMatch[1], 10)]) {
+      return LOG_TYPE_ID_MAP[parseInt(idMatch[1], 10)];
+    }
+
+    if (/didn.?t find|didnt find|nie znaleziono|not found|\bdnf\b|icon_sad|icon-dnf|dnf/.test(s)) {
+      return "Didn't find it";
+    }
+    if (/needs archived|wymaga archiw|do archiw|icon_remove/.test(s)) {
+      return 'Needs Archived';
+    }
+    if (/owner maintenance|serwis wla|serwis wła|icon_maint/.test(s)) {
+      return 'Owner Maintenance';
+    }
+    if (/needs maintenance|wymaga serwisu|potrzebny serwis|icon_needsmaint|needsmaint/.test(s)) {
+      return 'Needs Maintenance';
+    }
+    if (/webcam|kamera|icon_camera/.test(s)) {
+      return 'Webcam Photo Taken';
+    }
+    if (/will attend|wezme udzial|wezmę udział|icon_rsvp|will-attend|willattend/.test(s)) {
+      return 'Will Attend';
+    }
+    if (/attended|uczestnicz|wzialem udzial|wziąłem udział|icon_attended/.test(s)) {
+      return 'Attended';
+    }
+    if (/write note|napisz notat|notatka|icon_note|note/.test(s)) {
+      return 'Write note';
+    }
+    if (/found it|znalezion|icon_smile|found/.test(s)) {
+      return 'Found it';
+    }
+    return 'Found it';
+  }
+
+  function formatDateToFieldNoteUtc(d) {
+    if (!d || isNaN(d.getTime())) {
+      var now = new Date();
+      return now.toISOString().slice(0, 16) + 'Z';
+    }
+    return d.toISOString().slice(0, 16) + 'Z';
+  }
+
+  function normalizeGcTimestampUtc(raw, assumeUtcIfNoZone) {
+    if (!raw) return formatDateToFieldNoteUtc(new Date());
+    var str = String(raw).trim();
+    if (!str) return formatDateToFieldNoteUtc(new Date());
+
+    // ASP.NET /Date(1712345678000)/
+    var msMatch = str.match(/\/Date\((-?\d+)(?:[+-]\d{4})?\)\//);
+    if (msMatch) {
+      return formatDateToFieldNoteUtc(new Date(parseInt(msMatch[1], 10)));
+    }
+
+    // ISO with explicit timezone (Z or +/-HH:MM)
+    if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(str)) {
+      return formatDateToFieldNoteUtc(new Date(str.replace(' ', 'T')));
+    }
+
+    // ISO without timezone
+    var isoNoTz = str.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2}))?(?:\.\d+)?$/);
+    if (isoNoTz) {
+      if (assumeUtcIfNoZone) {
+        return isoNoTz[1] + 'T' + isoNoTz[2] + 'Z';
+      }
+      var localDate = new Date(isoNoTz[1] + 'T' + isoNoTz[2] + ':' + (isoNoTz[3] || '00'));
+      return formatDateToFieldNoteUtc(localDate);
+    }
+
+    // YYYY-MM-DD only
+    if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+      return str + 'T12:00Z';
+    }
+
+    // DD.MM.YYYY [HH:MM]
+    var dotMatch = str.match(/(\d{1,2})\.(\d{1,2})\.(\d{4})(?:[,\s]+(\d{1,2}):(\d{2}))?/);
+    if (dotMatch) {
+      var dDot = new Date(
+        parseInt(dotMatch[3], 10),
+        parseInt(dotMatch[2], 10) - 1,
+        parseInt(dotMatch[1], 10),
+        dotMatch[4] ? parseInt(dotMatch[4], 10) : 12,
+        dotMatch[5] ? parseInt(dotMatch[5], 10) : 0
+      );
+      return formatDateToFieldNoteUtc(dDot);
+    }
+
+    // MM/DD/YYYY or DD/MM/YYYY [HH:MM] [AM/PM]
+    var slashMatch = str.match(/(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[,\s]+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?)?/i);
+    if (slashMatch) {
+      var p1 = parseInt(slashMatch[1], 10);
+      var p2 = parseInt(slashMatch[2], 10);
+      var yr = parseInt(slashMatch[3], 10);
+      var month = p1 > 12 ? p2 : p1;
+      var day = p1 > 12 ? p1 : p2;
+      var hr = slashMatch[4] ? parseInt(slashMatch[4], 10) : 12;
+      var min = slashMatch[5] ? parseInt(slashMatch[5], 10) : 0;
+      var ampm = (slashMatch[6] || '').toUpperCase();
+      if (ampm === 'PM' && hr < 12) hr += 12;
+      if (ampm === 'AM' && hr === 12) hr = 0;
+      return formatDateToFieldNoteUtc(new Date(yr, month - 1, day, hr, min));
+    }
+
+    // Polish textual dates e.g. "22 gru 2026"
+    var plMonths = {
+      sty: 0, stycz: 0, lut: 1, mar: 2, kwi: 3, maj: 4, cze: 5,
+      lip: 6, sie: 7, wrz: 8, paz: 9, 'paź': 9, lis: 10, gru: 11
+    };
+    var plMatch = str.toLowerCase().match(/(\d{1,2})\s+([a-ząćęłńóśźż]{3,})\.?\s+(\d{4})(?:[,\s]+(\d{1,2}):(\d{2}))?/i);
+    if (plMatch) {
+      var mKey = plMatch[2].slice(0, 3);
+      if (plMonths[mKey] !== undefined) {
+        return formatDateToFieldNoteUtc(
+          new Date(
+            parseInt(plMatch[3], 10),
+            plMonths[mKey],
+            parseInt(plMatch[1], 10),
+            plMatch[4] ? parseInt(plMatch[4], 10) : 12,
+            plMatch[5] ? parseInt(plMatch[5], 10) : 0
+          )
+        );
+      }
+    }
+
+    var parsed = new Date(str);
+    if (!isNaN(parsed.getTime())) {
+      return formatDateToFieldNoteUtc(parsed);
+    }
+
+    return formatDateToFieldNoteUtc(new Date());
+  }
+
+  function extractDraftGuidFromUrl(urlStr) {
+    if (!urlStr) return '';
+    var m1 = String(urlStr).match(/\/draft\/([a-z0-9-]+)\/compose/i);
+    if (m1) return m1[1].toLowerCase();
+    var m2 = String(urlStr).match(/[?&]guid=([a-z0-9-]+)/i);
+    if (m2) return m2[1].toLowerCase();
+    return '';
+  }
+
+  function normalizeApiDraftRecord(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+
+    var codeCandidate =
+      raw.geocacheCode ||
+      raw.cacheCode ||
+      (raw.geocache && (raw.geocache.referenceCode || raw.geocache.code)) ||
+      (typeof raw.referenceCode === 'string' && /^GC[A-Z0-9]{1,8}$/i.test(raw.referenceCode) ? raw.referenceCode : '') ||
+      (typeof raw.code === 'string' && /^GC[A-Z0-9]{1,8}$/i.test(raw.code) ? raw.code : '');
+
+    if (!codeCandidate) return null;
+    var code = String(codeCandidate).trim().toUpperCase();
+    if (!/^GC[A-Z0-9]{1,8}$/.test(code)) return null;
+
+    var guid = String(
+      raw.guid ||
+      raw.draftGuid ||
+      raw.referenceCode ||
+      raw.id ||
+      ''
+    ).trim().toLowerCase();
+    if (guid === code.toLowerCase()) guid = '';
+
+    var cacheName = String(
+      raw.geocacheName ||
+      raw.cacheName ||
+      (raw.geocache && raw.geocache.name) ||
+      raw.name ||
+      ''
+    ).trim();
+
+    var rawUtc = raw.loggedDateUtc || raw.utcDate || raw.dateLoggedUtc;
+    var rawLocal = raw.loggedDate || raw.dateLogged || raw.visitDate || raw.date;
+    var timestampUtc = rawUtc
+      ? normalizeGcTimestampUtc(rawUtc, true)
+      : normalizeGcTimestampUtc(rawLocal, false);
+
+    var type = normalizeGcLogType(
+      raw.logType || raw.geocacheLogType || raw.logTypeName || raw.type,
+      raw.logTypeId || raw.geocacheLogTypeId || raw.wptLogTypeId
+    );
+
+    var noteRaw =
+      raw.note !== undefined && raw.note !== null ? raw.note :
+      raw.logText !== undefined && raw.logText !== null ? raw.logText :
+      raw.text !== undefined && raw.text !== null ? raw.text :
+      raw.comment !== undefined && raw.comment !== null ? raw.comment : '';
+
+    var text = String(noteRaw).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+
+    return {
+      guid: guid,
+      code: code,
+      cacheName: cacheName,
+      timestampUtc: timestampUtc,
+      type: type,
+      text: text,
+      favorite: Boolean(raw.usedFavoritePoint || raw.isFavorite || raw.favorite),
+      fromApi: true
+    };
+  }
+
+  function extractDraftArrayFromJson(json) {
+    if (!json) return [];
+    var candidates = [];
+    if (Array.isArray(json)) {
+      candidates = json;
+    } else if (typeof json === 'object') {
+      var listKeys = ['data', 'drafts', 'items', 'results', 'value', 'Drafts', 'Data'];
+      for (var i = 0; i < listKeys.length; i++) {
+        if (Array.isArray(json[listKeys[i]])) {
+          candidates = json[listKeys[i]];
+          break;
+        }
+      }
+    }
+    var out = [];
+    for (var j = 0; j < candidates.length; j++) {
+      var rec = normalizeApiDraftRecord(candidates[j]);
+      if (rec) out.push(rec);
+    }
+    return out;
+  }
+
+  function recordCapturedApiDrafts(records, sourceUrl) {
+    if (!records || !records.length) return;
+    if (sourceUrl && /draft/i.test(sourceUrl) && !discoveredDraftsApiUrl) {
+      discoveredDraftsApiUrl = sourceUrl;
+    }
+    for (var i = 0; i < records.length; i++) {
+      var r = records[i];
+      if (r.guid) {
+        capturedApiDraftsByGuid[r.guid] = r;
+      }
+      var dup = capturedApiDraftsList.some(function (x) {
+        return (r.guid && x.guid && x.guid === r.guid) ||
+          (!r.guid && x.code === r.code && x.timestampUtc === r.timestampUtc && x.text === r.text);
+      });
+      if (!dup) {
+        capturedApiDraftsList.push(r);
+      }
+    }
+  }
+
+  function installDraftsNetworkCapture() {
+    if (draftsNetworkCaptureInstalled || !isDraftsPage()) return;
+    draftsNetworkCaptureInstalled = true;
+
+    var pageWin = getPageWindow();
+    if (!pageWin) return;
+
+    try {
+      if (typeof pageWin.fetch === 'function' && !pageWin.fetch.__gcDraftsHooked) {
+        var origFetch = pageWin.fetch;
+        var wrappedFetch = function () {
+          var args = arguments;
+          var reqUrl = '';
+          try {
+            reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url ? args[0].url : '');
+          } catch (e) {
+            reqUrl = '';
+          }
+          var p = origFetch.apply(this, args);
+          if (reqUrl && /draft/i.test(reqUrl) && p && typeof p.then === 'function') {
+            p.then(function (res) {
+              try {
+                if (res && res.ok) {
+                  res.clone().json().then(function (json) {
+                    var recs = extractDraftArrayFromJson(json);
+                    if (recs.length > 0) recordCapturedApiDrafts(recs, reqUrl);
+                  }).catch(function () {});
+                }
+              } catch (e) {
+                // ignore
+              }
+            }).catch(function () {});
+          }
+          return p;
+        };
+        wrappedFetch.__gcDraftsHooked = true;
+        pageWin.fetch = wrappedFetch;
+      }
+    } catch (e) {
+      // ignore fetch hook failures in restricted sandboxes
+    }
+
+    try {
+      var XhrProto = pageWin.XMLHttpRequest && pageWin.XMLHttpRequest.prototype;
+      if (XhrProto && !XhrProto.__gcDraftsHooked) {
+        var origOpen = XhrProto.open;
+        var origSend = XhrProto.send;
+        XhrProto.open = function (method, url) {
+          this.__gcUrl = String(url || '');
+          this.__gcMethod = String(method || 'GET').toUpperCase();
+          return origOpen.apply(this, arguments);
+        };
+        XhrProto.send = function () {
+          if (this.__gcUrl && /draft/i.test(this.__gcUrl) && this.__gcMethod === 'GET') {
+            this.addEventListener('load', function () {
+              try {
+                if (this.status >= 200 && this.status < 300 && this.responseText) {
+                  var json = JSON.parse(this.responseText);
+                  var recs = extractDraftArrayFromJson(json);
+                  if (recs.length > 0) recordCapturedApiDrafts(recs, this.__gcUrl);
+                }
+              } catch (e) {
+                // ignore non-JSON responses
+              }
+            });
+          }
+          return origSend.apply(this, arguments);
+        };
+        XhrProto.__gcDraftsHooked = true;
+      }
+    } catch (e) {
+      // ignore XHR hook failures
+    }
+  }
+
+  function buildPagedApiUrl(baseUrl, skip, take) {
+    try {
+      var u = new URL(baseUrl, window.location.origin);
+      u.searchParams.set('skip', String(skip));
+      u.searchParams.set('take', String(take));
+      return u.toString();
+    } catch (e) {
+      return baseUrl;
+    }
+  }
+
+  async function fetchAllDraftsFromApiIfAvailable() {
+    var endpoints = [];
+    if (discoveredDraftsApiUrl) {
+      endpoints.push(discoveredDraftsApiUrl);
+    }
+    endpoints.push('/api/proxy/web/v1/users/me/drafts?take=100&skip=0');
+    endpoints.push('/account/drafts/home/getdrafts?skip=0&take=100');
+
+    var seenUrls = new Set();
+    var take = 100;
+
+    for (var eIdx = 0; eIdx < endpoints.length; eIdx++) {
+      var ep = endpoints[eIdx];
+      if (!ep || seenUrls.has(ep)) continue;
+      seenUrls.add(ep);
+
+      try {
+        var collected = [];
+        var seenGuids = new Set();
+        var skip = 0;
+
+        for (var page = 0; page < 25; page++) {
+          var url = buildPagedApiUrl(ep, skip, take);
+          var res = await fetch(url, {
+            method: 'GET',
+            credentials: 'same-origin',
+            headers: { Accept: 'application/json' }
+          });
+          if (!res.ok) break;
+
+          var contentType = (res.headers.get('content-type') || '').toLowerCase();
+          if (contentType.indexOf('json') === -1) break;
+
+          var json = await res.json();
+          var batch = extractDraftArrayFromJson(json);
+          if (!batch.length) break;
+
+          var newlyAdded = 0;
+          for (var i = 0; i < batch.length; i++) {
+            var item = batch[i];
+            var dedupKey = item.guid || (item.code + '|' + item.timestampUtc + '|' + item.type + '|' + item.text);
+            if (!seenGuids.has(dedupKey)) {
+              seenGuids.add(dedupKey);
+              collected.push(item);
+              newlyAdded += 1;
+            }
+          }
+
+          if (newlyAdded === 0 || batch.length < take) break;
+          skip += batch.length;
+        }
+
+        if (collected.length > 0) {
+          return collected;
+        }
+      } catch (err) {
+        // try next endpoint
+      }
+    }
+
+    return [];
+  }
+
+  function extractDraftFromDomItem(itemEl) {
+    var code = getGcCodeFromDraftItem(itemEl);
+    if (!code) return null;
+
+    var composeLink = queryFirst(SELECTORS.composeLink, itemEl);
+    var guid = composeLink ? extractDraftGuidFromUrl(composeLink.href) : '';
+
+    var titleEl = queryFirst(SELECTORS.draftTitle, itemEl);
+    var cacheName = titleEl ? (titleEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+
+    // Wykryj typ logu na podstawie ikon SVG/IMG, klas lub etykiet tekstowych
+    var logTypeHints = [];
+    var typeNodes = itemEl.querySelectorAll(
+      '[class*="log-type"], [class*="logtype"], [data-log-type], .draft-log-type, .draft-type, img[alt], img[title], svg use, svg title'
+    );
+    for (var t = 0; t < typeNodes.length; t++) {
+      var n = typeNodes[t];
+      var tag = (n.tagName || '').toLowerCase();
+      if (tag === 'use') {
+        var href = n.getAttribute('href') || n.getAttribute('xlink:href') || '';
+        if (href) logTypeHints.push(href);
+      } else if (tag === 'img') {
+        if (n.alt) logTypeHints.push(n.alt);
+        if (n.title) logTypeHints.push(n.title);
+        if (n.src) logTypeHints.push(n.src);
+      } else {
+        if (n.getAttribute('data-log-type')) logTypeHints.push(n.getAttribute('data-log-type'));
+        if (n.className && typeof n.className === 'string') logTypeHints.push(n.className);
+        if (n.textContent) logTypeHints.push(n.textContent);
+      }
+    }
+    var logType = normalizeGcLogType(logTypeHints.join(' '));
+
+    // Wykryj date / godzine
+    var rawDate = '';
+    var timeEl = itemEl.querySelector('time[datetime], [datetime]');
+    if (timeEl) {
+      rawDate = timeEl.getAttribute('datetime') || timeEl.textContent || '';
+    }
+    if (!rawDate) {
+      var dateEl = itemEl.querySelector('.draft-date, .log-date, .date, [class*="date" i], [data-testid*="date" i]');
+      if (dateEl) {
+        rawDate = dateEl.getAttribute('title') || dateEl.textContent || '';
+      }
+    }
+    if (!rawDate) {
+      var itemText = itemEl.innerText || itemEl.textContent || '';
+      var dateMatch = itemText.match(/\b(\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2})?|\d{1,2}[./]\d{1,2}[./]\d{4}(?:[,\s]+\d{1,2}:\d{2})?)\b/);
+      if (dateMatch) rawDate = dateMatch[1];
+    }
+    var timestampUtc = normalizeGcTimestampUtc(rawDate, false);
+
+    // Wykryj tresc notatki
+    var noteEl = itemEl.querySelector(
+      '.draft-note, .note, .draft-text, .draft-log-text, .log-text, [data-testid="draft-note"], .draft-body'
+    );
+    var text = '';
+    if (noteEl) {
+      text = (noteEl.innerText || noteEl.textContent || '').trim();
+    } else {
+      var contentRoot = queryFirst(SELECTORS.draftContent, itemEl) || itemEl;
+      var paragraphs = contentRoot.querySelectorAll('p');
+      var parts = [];
+      for (var p = 0; p < paragraphs.length; p++) {
+        var pEl = paragraphs[p];
+        if (pEl.closest('.draft-actions, .draft-meta, .draft-header')) continue;
+        var pt = (pEl.innerText || pEl.textContent || '').trim();
+        if (!pt) continue;
+        if (/^GC[A-Z0-9]{1,8}$/i.test(pt)) continue;
+        if (/^(\d{4}-\d{2}-\d{2}|\d{1,2}[./]\d{1,2}[./]\d{4})/.test(pt) && pt.length < 30) continue;
+        parts.push(pt);
+      }
+      text = parts.join('\n');
+    }
+
+    return {
+      guid: guid,
+      code: code,
+      cacheName: cacheName,
+      timestampUtc: timestampUtc,
+      type: logType,
+      text: text.replace(/\r\n/g, '\n').replace(/\r/g, '\n'),
+      favorite: false,
+      fromApi: false
+    };
+  }
+
+  function serializeRecordsToVisitsTxt(records) {
+    var lines = [];
+    for (var i = 0; i < records.length; i++) {
+      var r = records[i];
+      var code = String(r.code || '').trim().toUpperCase();
+      if (!code) continue;
+      var ts = normalizeGcTimestampUtc(r.timestampUtc, true);
+      var type = r.type || 'Found it';
+      var body = String(r.text || '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n')
+        .replace(/"/g, '""');
+      lines.push(code + ',' + ts + ',' + type + ',"' + body + '"');
+    }
+    return lines.length > 0 ? lines.join('\r\n') + '\r\n' : '';
+  }
+
+  async function collectAllDraftsForStudio() {
+    var apiRecords = await fetchAllDraftsFromApiIfAvailable();
+    var allApiByGuid = {};
+    var allApiByCode = {};
+
+    var registerApi = function (list) {
+      for (var i = 0; i < list.length; i++) {
+        var rec = list[i];
+        if (rec.guid) {
+          allApiByGuid[rec.guid] = rec;
+        }
+        if (!allApiByCode[rec.code]) {
+          allApiByCode[rec.code] = [];
+        }
+        allApiByCode[rec.code].push(rec);
+      }
+    };
+
+    registerApi(apiRecords);
+    registerApi(capturedApiDraftsList);
+
+    var domItems = queryAllFirst(SELECTORS.draftItem);
+    var merged = [];
+    var usedApiRecords = new Set();
+
+    for (var d = 0; d < domItems.length; d++) {
+      var domRec = extractDraftFromDomItem(domItems[d]);
+      if (!domRec) continue;
+
+      var matchedApi = null;
+      if (domRec.guid && allApiByGuid[domRec.guid] && !usedApiRecords.has(allApiByGuid[domRec.guid])) {
+        matchedApi = allApiByGuid[domRec.guid];
+      } else if (allApiByCode[domRec.code] && allApiByCode[domRec.code].length > 0) {
+        for (var k = 0; k < allApiByCode[domRec.code].length; k++) {
+          var candidate = allApiByCode[domRec.code][k];
+          if (!usedApiRecords.has(candidate)) {
+            matchedApi = candidate;
+            break;
+          }
+        }
+      }
+
+      if (matchedApi) {
+        usedApiRecords.add(matchedApi);
+        merged.push({
+          guid: matchedApi.guid || domRec.guid,
+          code: matchedApi.code || domRec.code,
+          cacheName: matchedApi.cacheName || domRec.cacheName,
+          timestampUtc: matchedApi.timestampUtc || domRec.timestampUtc,
+          type: matchedApi.type || domRec.type,
+          text: matchedApi.text !== undefined ? matchedApi.text : domRec.text,
+          favorite: Boolean(matchedApi.favorite)
+        });
+      } else {
+        merged.push(domRec);
+      }
+    }
+
+    // Jesli API zwrocilo dodatkowe wpisy (np. niewyrenderowane jeszcze w DOM), dolacz je na koncu
+    var remainingSources = apiRecords.length > 0 ? apiRecords : capturedApiDraftsList;
+    for (var r = 0; r < remainingSources.length; r++) {
+      if (!usedApiRecords.has(remainingSources[r])) {
+        usedApiRecords.add(remainingSources[r]);
+        merged.push(remainingSources[r]);
+      }
+    }
+
+    var cacheNames = {};
+    var favSet = new Set(getFavList());
+    var favoriteCodes = [];
+    for (var m = 0; m < merged.length; m++) {
+      var item = merged[m];
+      if (item.cacheName && !cacheNames[item.code]) {
+        cacheNames[item.code] = item.cacheName;
+      }
+      if ((item.favorite || favSet.has(item.code)) && favoriteCodes.indexOf(item.code) === -1) {
+        favoriteCodes.push(item.code);
+      }
+    }
+
+    return {
+      records: merged,
+      visitsText: serializeRecordsToVisitsTxt(merged),
+      cacheNames: cacheNames,
+      favoriteCodes: favoriteCodes
+    };
+  }
+
+  async function resolveStudioTargetUrl() {
+    var saved = '';
+    try {
+      saved = await gmGetAsync(STUDIO_URL_KEY, '');
+    } catch (e) {
+      saved = '';
+    }
+    if (!saved) {
+      try {
+        saved = GM_getValue(STUDIO_URL_KEY, '');
+      } catch (e) {
+        saved = '';
+      }
+    }
+    if (typeof saved === 'string' && /^https?:\/\//i.test(saved)) {
+      return saved;
+    }
+    return DEFAULT_STUDIO_URL;
   }
 
   // --- SEKCJA 2: AUTO SCROLL + KOLEJKA LOGOWANIA ---
@@ -1624,7 +2350,7 @@
     if (res.addedDrafts > 0) {
       return 'Wgrano ' + res.fileName + ' (+' + res.addedDrafts + ' draftow na liscie)' + suffix;
     }
-    return 'Przekazano plik ' + res.fileName + ' (' + res.draftCount + ' wpisow)' + suffix + ' — sprawdz powiadomienie strony.';
+    return 'Przekazano plik ' + res.fileName + ' (' + res.draftCount + ' wpisow)' + suffix + ' - sprawdz powiadomienie strony.';
   }
 
   function createBridgeBannerElement(manifest) {
@@ -1770,7 +2496,7 @@
     if (alreadyInjected) {
       setBridgeBannerStatus(
         (manifest.fileName || 'geocache_visits.txt') +
-        ' juz przeslany (' + manifest.draftCount + ' draftow · ' + favCount + ' Favow · ' + photoCount + ' zdjec) — gotowe do "Post all in queue".'
+        ' juz przeslany (' + manifest.draftCount + ' draftow · ' + favCount + ' Favow · ' + photoCount + ' zdjec) - gotowe do "Post all in queue".'
       );
       ensureBridgeBannerMounted();
       return;
@@ -1778,7 +2504,7 @@
 
     setBridgeBannerStatus(
       (manifest.fileName || 'geocache_visits.txt') +
-      ' · ' + manifest.draftCount + ' draftow · ' + favCount + ' Favow · ' + photoCount + ' zdjec — oczekiwanie na zaladowanie strony draftow…'
+      ' · ' + manifest.draftCount + ' draftow · ' + favCount + ' Favow · ' + photoCount + ' zdjec - oczekiwanie na zaladowanie strony draftow…'
     );
     ensureBridgeBannerMounted();
 
@@ -1786,7 +2512,7 @@
     var input = await waitForVisitsFileInput(12000);
     if (!input) {
       setBridgeBannerStatus(
-        'Nie wykryto pola #fileUpload na stronie — kliknij "Wgraj plik .txt ponownie", gdy lista draftow sie zaladuje.'
+        'Nie wykryto pola #fileUpload na stronie - kliknij "Wgraj plik .txt ponownie", gdy lista draftow sie zaladuje.'
       );
       ensureBridgeBannerMounted();
       return;
@@ -1848,7 +2574,7 @@
       if (isToolbarBusy) return;
       var current = getFavList().join(', ');
       var input = prompt(
-        'Kody GC do przyznania punktu ulubionego (Fav) — synchronizowane automatycznie z GeoDraft Studio lub wpisane recznie.\n' +
+        'Kody GC do przyznania punktu ulubionego (Fav) - synchronizowane automatycznie z GeoDraft Studio lub wpisane recznie.\n' +
         'Pozostaw puste, aby wyczyscic liste:',
         current
       );
@@ -1910,7 +2636,7 @@
 
       try {
         var urls = await scrollAllDraftsIntoView(function (count, step) {
-          postBtn.textContent = 'Przewijanie (' + step + ') — ' + count + '…';
+          postBtn.textContent = 'Przewijanie (' + step + ') - ' + count + '…';
         });
 
         if (!urls.length) {
@@ -1930,7 +2656,7 @@
         if (favs.length > 0) {
           confirmMsg += '\nPunkty ulubione (Fav) dopasowane do kolejki: ' + matchedFavs.length + ' / ' + favs.length + '.';
           if (missingFavs.length > 0) {
-            confirmMsg += '\nUwaga — brak na liscie draftow: ' + missingFavs.join(', ');
+            confirmMsg += '\nUwaga - brak na liscie draftow: ' + missingFavs.join(', ');
           }
         }
         if (photoSummary.totalPhotos > 0) {
@@ -1956,9 +2682,74 @@
       }
     });
 
+    // 4. Przekaz drafty do GeoDraft Studio (scroll + eksport w formacie geocache_visits.txt)
+    var sendToStudioBtn = document.createElement('button');
+    sendToStudioBtn.id = 'gc-send-to-studio-btn';
+    sendToStudioBtn.type = 'button';
+    sendToStudioBtn.className = 'gc-auto-btn gc-auto-btn-studio';
+    sendToStudioBtn.textContent = '↗ Edytuj w GeoDraft Studio';
+    sendToStudioBtn.title = 'Przewin wszystkie drafty ze strony i przekaz je do masowej obrobki w GeoDraft Studio';
+
+    sendToStudioBtn.addEventListener('click', async function () {
+      if (isToolbarBusy) return;
+      isToolbarBusy = true;
+      var originalText = sendToStudioBtn.textContent;
+      setToolbarDisabled(true);
+
+      try {
+        await scrollAllDraftsIntoView(function (count, step) {
+          sendToStudioBtn.textContent = 'Przewijanie (' + step + ') - ' + count + '…';
+        });
+
+        sendToStudioBtn.textContent = 'Zbieranie draftow…';
+        var bundle = await collectAllDraftsForStudio();
+
+        if (!bundle.records.length || !bundle.visitsText) {
+          alert('Nie znaleziono zadnych draftow na stronie do przekazania do GeoDraft Studio.');
+          return;
+        }
+
+        var transferPayload = {
+          protocolVersion: SCRIPT_VERSION,
+          transferId: 'gc2s_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7),
+          createdAt: new Date().toISOString(),
+          source: 'geocaching.com/account/drafts',
+          visitsText: bundle.visitsText,
+          draftCount: bundle.records.length,
+          cacheNames: bundle.cacheNames,
+          favoriteCodes: bundle.favoriteCodes
+        };
+
+        var serializedPayload = JSON.stringify(transferPayload);
+        await gmSetAsync(INCOMING_DRAFTS_KEY, serializedPayload);
+        try {
+          GM_setValue(INCOMING_DRAFTS_KEY, serializedPayload);
+        } catch (e) {
+          // ignore sync fallback error
+        }
+
+        var targetUrl = await resolveStudioTargetUrl();
+        sendToStudioBtn.textContent = 'Otwieranie GeoDraft Studio (' + bundle.records.length + ')…';
+
+        if (typeof GM_openInTab === 'function') {
+          GM_openInTab(targetUrl, { active: true, insert: true, setParent: true });
+        } else {
+          window.open(targetUrl, '_blank', 'noopener');
+        }
+      } catch (err) {
+        console.error('[GC Drafts Auto] Blad przekazywania draftow do GeoDraft Studio:', err);
+        alert('Nie udalo sie przekazac draftow do GeoDraft Studio: ' + (err && err.message ? err.message : String(err)));
+      } finally {
+        isToolbarBusy = false;
+        setToolbarDisabled(false);
+        sendToStudioBtn.textContent = originalText;
+      }
+    });
+
     bar.appendChild(favBtn);
     bar.appendChild(photosBtn);
     bar.appendChild(postBtn);
+    bar.appendChild(sendToStudioBtn);
     return bar;
   }
 
@@ -2125,6 +2916,7 @@
   // --- START ---
 
   if (isDraftsPage()) {
+    installDraftsNetworkCapture();
     var initDraftsPage = function () {
       startPersistentDraftsWatcher();
       initDraftsUploadBridge();
