@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GC Drafts - PGC Checker + Auto Scroll, Post & GeoDraft Bridge
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.0.0
+// @version      3.0.3
 // @description  Dodaje link Project-GC Challenge Checker, autoscroll listy draftow, kolejke logowania, automatyczne Favy, upload zdjec oraz bezposredni mostek z GeoDraft Studio (draft.geopyra.pl).
 // @author       sernikk (+GeoDraft Studio)
 // @match        https://draft.geopyra.pl/*
@@ -27,7 +27,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.0.0';
+  var SCRIPT_VERSION = '3.0.3';
   var CHECKER_BASE = 'https://project-gc.com/Challenges/';
 
   // Klucze kolejki i Favow (kompatybilne z GC-scripts v2.x)
@@ -43,6 +43,8 @@
   var MANIFEST_KEY = 'geodraft_bridge_manifest_v1';
   var PHOTO_KEY_PREFIX = 'geodraft_bridge_photo_';
   var PHOTO_DONE_CODES_KEY = 'geodraft_bridge_done_codes_v1';
+  var VISITS_INJECTED_BUNDLE_KEY = 'geodraft_bridge_visits_injected_v1';
+  var FAVS_SYNCED_BUNDLE_KEY = 'geodraft_bridge_favs_synced_v1';
   var PHOTO_UPLOADED_KEY = 'gc_auto_post_photo_uploaded_v1';
   var PHOTO_FAILED_KEY = 'gc_auto_post_photo_failed_v1';
 
@@ -171,22 +173,29 @@
 
           await gmSetAsync(MANIFEST_KEY, JSON.stringify(manifest));
           await gmSetAsync(PHOTO_DONE_CODES_KEY, JSON.stringify([]));
+          await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
 
-          // Automatyczna synchronizacja listy Favow prosto do kolejki GC-scripts
+          // Automatyczna, w pelni oczekiwana synchronizacja listy Favow do kolejki GC-scripts
           var syncedFavs = Array.isArray(manifest.favoriteCodes) ? manifest.favoriteCodes : [];
-          GM_setValue(FAVS_KEY, syncedFavs);
-          GM_setValue(FAV_AWARDED_KEY, []);
-          GM_setValue(FAV_FAILED_KEY, []);
-          GM_setValue(PHOTO_UPLOADED_KEY, []);
-          GM_setValue(PHOTO_FAILED_KEY, []);
+          await gmSetAsync(FAVS_KEY, syncedFavs);
+          try {
+            GM_setValue(FAVS_KEY, syncedFavs);
+          } catch (e) {
+            // ignore sync fallback error
+          }
+          await gmSetAsync(FAVS_SYNCED_BUNDLE_KEY, '');
+          await gmSetAsync(FAV_AWARDED_KEY, []);
+          await gmSetAsync(FAV_FAILED_KEY, []);
+          await gmSetAsync(PHOTO_UPLOADED_KEY, []);
+          await gmSetAsync(PHOTO_FAILED_KEY, []);
 
           await cleanupOldPhotos(activeKeys);
-          reply(req.requestId, true, { bundleId: manifest.bundleId });
+          reply(req.requestId, true, { bundleId: manifest.bundleId, favCount: syncedFavs.length });
           return;
         }
 
         if (req.action === 'launch') {
-          var url = (req.payload && req.payload.url) || 'https://www.geocaching.com/account/drafts/home/upload';
+          var url = (req.payload && req.payload.url) || 'https://www.geocaching.com/account/drafts';
           if (typeof GM_openInTab === 'function') {
             GM_openInTab(url, { active: true, insert: true, setParent: true });
           } else {
@@ -268,6 +277,11 @@
   var hasRunStep = false;
   var isToolbarBusy = false;
   var uiSyncTimer = null;
+  var bridgeBannerStatusText = '';
+  var bridgeBannerDismissed = false;
+  var bridgeAutoUploadStarted = false;
+  var activeManifestCache = null;
+  var activeFavsCache = null;
 
   function randInt(min, max) {
     return Math.floor(Math.random() * (max - min + 1)) + min;
@@ -303,64 +317,137 @@
     return [];
   }
 
-  function isDraftsUploadPage() {
-    return location.pathname.toLowerCase().indexOf('/account/drafts/home/upload') === 0;
-  }
-
-  function isDraftsListPage() {
-    return location.pathname.toLowerCase().indexOf('/account/drafts') === 0 && !isDraftsUploadPage();
+  function isDraftsPage() {
+    return location.pathname.toLowerCase().indexOf('/account/drafts') === 0;
   }
 
   // --- POMOCNIKI PACZKI GEODRAFT STUDIO & ZDJEC ---
 
+  function getPageWindow() {
+    try {
+      if (typeof unsafeWindow !== 'undefined' && unsafeWindow) {
+        return unsafeWindow;
+      }
+    } catch (e) {
+      // ignore
+    }
+    return window;
+  }
+
+  function createNativeFile(parts, fileName, options) {
+    var pageWin = getPageWindow();
+    try {
+      if (pageWin && typeof pageWin.File === 'function') {
+        return new pageWin.File(parts, fileName, options);
+      }
+    } catch (e) {
+      // fallback to sandbox File
+    }
+    return new File(parts, fileName, options);
+  }
+
   function base64ToFile(base64, fileName, mimeType) {
     var bin = atob(base64);
-    var bytes = new Uint8Array(bin.length);
+    var pageWin = getPageWindow();
+    var Uint8Ctor = (pageWin && typeof pageWin.Uint8Array === 'function') ? pageWin.Uint8Array : Uint8Array;
+    var bytes;
+    try {
+      bytes = new Uint8Ctor(bin.length);
+    } catch (e) {
+      bytes = new Uint8Array(bin.length);
+    }
     for (var i = 0; i < bin.length; i++) {
       bytes[i] = bin.charCodeAt(i);
     }
-    return new File([bytes], fileName || 'photo.jpg', {
+    return createNativeFile([bytes], fileName || 'photo.jpg', {
       type: mimeType || 'image/jpeg',
       lastModified: Date.now()
     });
   }
 
+  function createTextFile(text, fileName) {
+    return createNativeFile([text], fileName || 'geocache_visits.txt', {
+      type: 'text/plain;charset=utf-8',
+      lastModified: Date.now()
+    });
+  }
+
   function setInputFiles(input, files) {
-    var dt = new DataTransfer();
-    for (var i = 0; i < files.length; i++) {
-      dt.items.add(files[i]);
+    var pageWin = getPageWindow();
+    var dt;
+    try {
+      var DtCtor = (pageWin && typeof pageWin.DataTransfer === 'function') ? pageWin.DataTransfer : DataTransfer;
+      dt = new DtCtor();
+      for (var i = 0; i < files.length; i++) {
+        dt.items.add(files[i]);
+      }
+    } catch (e) {
+      dt = new DataTransfer();
+      for (var j = 0; j < files.length; j++) {
+        dt.items.add(files[j]);
+      }
     }
-    var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'files');
+
+    var proto = (pageWin && pageWin.HTMLInputElement && pageWin.HTMLInputElement.prototype)
+      || window.HTMLInputElement.prototype;
+    var desc = Object.getOwnPropertyDescriptor(proto, 'files');
     if (desc && desc.set) {
-      desc.set.call(input, dt.files);
+      try {
+        desc.set.call(input, dt.files);
+      } catch (e) {
+        input.files = dt.files;
+      }
     } else {
       input.files = dt.files;
     }
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
+
+    var EventCtor = (pageWin && typeof pageWin.Event === 'function') ? pageWin.Event : Event;
+    try {
+      input.dispatchEvent(new EventCtor('input', { bubbles: true, cancelable: true }));
+      input.dispatchEvent(new EventCtor('change', { bubbles: true, cancelable: true }));
+    } catch (e) {
+      input.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
+    }
   }
 
   function setInputTextValue(el, value) {
+    var pageWin = getPageWindow();
     var proto = el.tagName === 'TEXTAREA'
-      ? window.HTMLTextAreaElement.prototype
-      : window.HTMLInputElement.prototype;
+      ? ((pageWin && pageWin.HTMLTextAreaElement && pageWin.HTMLTextAreaElement.prototype) || window.HTMLTextAreaElement.prototype)
+      : ((pageWin && pageWin.HTMLInputElement && pageWin.HTMLInputElement.prototype) || window.HTMLInputElement.prototype);
     var desc = Object.getOwnPropertyDescriptor(proto, 'value');
     if (desc && desc.set) {
-      desc.set.call(el, value);
+      try {
+        desc.set.call(el, value);
+      } catch (e) {
+        el.value = value;
+      }
     } else {
       el.value = value;
     }
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
+    var EventCtor = (pageWin && typeof pageWin.Event === 'function') ? pageWin.Event : Event;
+    try {
+      el.dispatchEvent(new EventCtor('input', { bubbles: true }));
+      el.dispatchEvent(new EventCtor('change', { bubbles: true }));
+    } catch (e) {
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
   }
 
   function loadManifestSync() {
-    return safeParse(GM_getValue(MANIFEST_KEY, ''));
+    if (activeManifestCache) return activeManifestCache;
+    var parsed = safeParse(GM_getValue(MANIFEST_KEY, ''));
+    if (parsed) activeManifestCache = parsed;
+    return parsed;
   }
 
   async function loadManifestAsync() {
     var raw = await gmGetAsync(MANIFEST_KEY, '');
-    return safeParse(raw);
+    var parsed = safeParse(raw);
+    activeManifestCache = parsed;
+    return parsed;
   }
 
   function loadDonePhotoCodesSync() {
@@ -376,10 +463,13 @@
   }
 
   async function clearBridgeBundle() {
+    activeManifestCache = null;
     await gmDeleteAsync(MANIFEST_KEY);
     await gmDeleteAsync(PHOTO_DONE_CODES_KEY);
-    GM_setValue(PHOTO_UPLOADED_KEY, []);
-    GM_setValue(PHOTO_FAILED_KEY, []);
+    await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
+    await gmSetAsync(FAVS_SYNCED_BUNDLE_KEY, '');
+    await gmSetAsync(PHOTO_UPLOADED_KEY, []);
+    await gmSetAsync(PHOTO_FAILED_KEY, []);
     await cleanupOldPhotos(new Set());
   }
 
@@ -428,16 +518,84 @@
   }
 
   function findVisitsFileInput() {
+    // Na https://www.geocaching.com/account/drafts Backbone renderuje ukryty:
+    // <input type="file" class="csv-upload visuallyhidden" accept=".txt" name="csvUpload" id="fileUpload" multiple>
+    var direct = document.querySelector(
+      'input#fileUpload[type="file"], input.csv-upload[type="file"], input[name="csvUpload"][type="file"]'
+    );
+    if (direct) return direct;
+
     var inputs = Array.prototype.slice.call(document.querySelectorAll('input[type="file"]'));
     return (
       inputs.find(function (i) {
-        return /txt|field|visit|draft/i.test((i.accept || '') + ' ' + (i.id || '') + ' ' + (i.name || ''));
+        return /txt|csv|field|visit|draft|upload/i.test(
+          (i.accept || '') + ' ' + (i.id || '') + ' ' + (i.name || '') + ' ' + (i.className || '')
+        );
       }) ||
       inputs.find(function (i) {
         return (i.accept || '').toLowerCase().indexOf('image') === -1;
       }) ||
       null
     );
+  }
+
+  async function waitForVisitsFileInput(timeoutMs) {
+    var deadline = Date.now() + (timeoutMs || 10000);
+    while (Date.now() < deadline) {
+      var input = findVisitsFileInput();
+      var draftList = document.querySelector('#draftList');
+      if (input && draftList) {
+        return input;
+      }
+      await sleep(250);
+    }
+    return findVisitsFileInput();
+  }
+
+  function getAlertContainerText() {
+    var container = document.getElementById('alertContainer');
+    if (!container) return '';
+    return (container.innerText || container.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function waitForDraftsUploadFeedback(prevDraftCount, prevAlertText, timeoutMs) {
+    return new Promise(function (resolve) {
+      var start = Date.now();
+      var settled = false;
+
+      function finish(result) {
+        if (settled) return;
+        settled = true;
+        clearInterval(poll);
+        observer.disconnect();
+        resolve(result);
+      }
+
+      function check() {
+        if (settled) return;
+        var alertText = getAlertContainerText();
+        var currentCount = queryAllFirst(SELECTORS.draftItem).length;
+        var elapsed = Date.now() - start;
+
+        var hasNewAlert = Boolean(alertText) && alertText !== prevAlertText;
+        var addedDrafts = currentCount > prevDraftCount ? (currentCount - prevDraftCount) : 0;
+
+        if (hasNewAlert || (addedDrafts > 0 && elapsed > 600)) {
+          finish({ alertText: alertText, addedDrafts: addedDrafts, timedOut: false });
+          return;
+        }
+        if (elapsed >= (timeoutMs || 9000)) {
+          finish({ alertText: alertText, addedDrafts: addedDrafts, timedOut: true });
+        }
+      }
+
+      var hub = document.getElementById('draftsHub') || document.body;
+      var observer = new MutationObserver(check);
+      if (hub) {
+        observer.observe(hub, { childList: true, subtree: true, characterData: true });
+      }
+      var poll = setInterval(check, 250);
+    });
   }
 
   function findPhotoFileInput() {
@@ -557,17 +715,32 @@
     if (!manifest || !manifest.visitsText) {
       return { ok: false, reason: 'Brak oczekujacej paczki z GeoDraft Studio.' };
     }
-    var input = findVisitsFileInput();
+    var input = await waitForVisitsFileInput(5000);
     if (!input) {
-      return { ok: false, reason: 'Nie znaleziono pola wyboru pliku na tej stronie.' };
+      return { ok: false, reason: 'Nie znaleziono pola input#fileUpload na stronie draftow.' };
     }
-    var blob = new Blob([manifest.visitsText], { type: 'text/plain;charset=utf-8' });
-    var file = new File([blob], manifest.fileName || 'geocache_visits.txt', {
-      type: 'text/plain',
-      lastModified: Date.now()
-    });
+
+    var prevDraftCount = queryAllFirst(SELECTORS.draftItem).length;
+    var prevAlertText = getAlertContainerText();
+
+    var file = createTextFile(manifest.visitsText, manifest.fileName || 'geocache_visits.txt');
     setInputFiles(input, [file]);
-    return { ok: true, fileName: file.name, draftCount: manifest.draftCount };
+
+    if (manifest.bundleId) {
+      await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, manifest.bundleId);
+    }
+
+    // Geocaching.com na /account/drafts automatycznie wysyla plik AJAX-em po zdarzeniu change na #fileUpload
+    var feedback = await waitForDraftsUploadFeedback(prevDraftCount, prevAlertText, 9000);
+
+    return {
+      ok: true,
+      fileName: file.name,
+      draftCount: manifest.draftCount,
+      alertText: feedback.alertText,
+      addedDrafts: feedback.addedDrafts,
+      timedOut: feedback.timedOut
+    };
   }
 
   function recordPhotoUploaded(gcCode, count) {
@@ -669,11 +842,13 @@
   }
 
   function getFavList() {
+    if (Array.isArray(activeFavsCache)) return activeFavsCache;
     var list = GM_getValue(FAVS_KEY, []);
     return Array.isArray(list) ? list : [];
   }
 
   function clearFavData() {
+    activeFavsCache = [];
     GM_setValue(FAVS_KEY, []);
     GM_setValue(FAV_AWARDED_KEY, []);
     GM_setValue(FAV_FAILED_KEY, []);
@@ -1438,32 +1613,67 @@
     document.body.appendChild(btn);
   }
 
-  // --- SEKCJA 3: AUTO-UPLOAD NA /account/drafts/home/upload ---
+  // --- SEKCJA 3: AUTO-UPLOAD PLIKU .TXT I SYNCHRONIZACJA FAVOW NA /account/drafts ---
 
-  async function mountDraftsUploadBridge() {
-    if (!isDraftsUploadPage()) return;
-    injectStyles();
+  async function syncFavsFromManifestIfNeeded(manifest) {
+    if (!manifest || !manifest.bundleId) return;
+    var syncedBundleId = await gmGetAsync(FAVS_SYNCED_BUNDLE_KEY, '');
+    var currentFavs = await gmGetAsync(FAVS_KEY, []);
+    var manifestFavs = Array.isArray(manifest.favoriteCodes) ? manifest.favoriteCodes : [];
 
-    var manifest = await loadManifestAsync();
-    if (!manifest || !manifest.visitsText) return;
+    if (syncedBundleId !== manifest.bundleId) {
+      activeFavsCache = manifestFavs;
+      await gmSetAsync(FAVS_KEY, manifestFavs);
+      await gmSetAsync(FAVS_SYNCED_BUNDLE_KEY, manifest.bundleId);
+      GM_setValue(FAVS_KEY, manifestFavs);
+    } else if (Array.isArray(currentFavs)) {
+      activeFavsCache = currentFavs;
+      GM_setValue(FAVS_KEY, currentFavs);
+    }
 
-    if (document.getElementById('gc-bridge-upload-banner')) return;
+    updateFavButtonAppearance(document.getElementById('gc-favs-config-btn'));
+  }
 
+  function setBridgeBannerStatus(text) {
+    bridgeBannerStatusText = text;
+    var detailEl = document.getElementById('gc-bridge-upload-detail');
+    if (detailEl) {
+      detailEl.textContent = text;
+    }
+  }
+
+  function formatUploadResultMessage(res, manifest) {
+    var favCount = Array.isArray(manifest.favoriteCodes) ? manifest.favoriteCodes.length : 0;
+    var photoCount = manifest.totalPhotos || 0;
+    var suffix = ' (' + favCount + ' Favow · ' + photoCount + ' zdjec w pamieci)';
+    if (res.alertText) {
+      return 'Geocaching.com: "' + res.alertText + '"' + suffix;
+    }
+    if (res.addedDrafts > 0) {
+      return 'Wgrano ' + res.fileName + ' (+' + res.addedDrafts + ' draftow na liscie)' + suffix;
+    }
+    return 'Przekazano plik ' + res.fileName + ' (' + res.draftCount + ' wpisow)' + suffix + ' — sprawdz powiadomienie strony.';
+  }
+
+  function createBridgeBannerElement(manifest) {
     var banner = document.createElement('div');
     banner.id = 'gc-bridge-upload-banner';
 
     var info = document.createElement('div');
     var titleEl = document.createElement('strong');
-    titleEl.textContent = 'GeoDraft Studio · Gotowa paczka do importu';
+    titleEl.textContent = 'GeoDraft Studio · Paczka gotowa';
     titleEl.style.display = 'block';
 
     var detailEl = document.createElement('span');
+    detailEl.id = 'gc-bridge-upload-detail';
     detailEl.style.fontSize = '12px';
+
     var favCount = Array.isArray(manifest.favoriteCodes) ? manifest.favoriteCodes.length : 0;
     var photoCount = manifest.totalPhotos || 0;
-    detailEl.textContent =
+    detailEl.textContent = bridgeBannerStatusText || (
       (manifest.fileName || 'geocache_visits.txt') +
-      ' · ' + manifest.draftCount + ' draftow · ' + favCount + ' Favow · ' + photoCount + ' zdjec — trwa ladowanie pliku…';
+      ' · ' + manifest.draftCount + ' draftow · ' + favCount + ' Favow · ' + photoCount + ' zdjec'
+    );
 
     info.appendChild(titleEl);
     info.appendChild(detailEl);
@@ -1473,12 +1683,20 @@
 
     var injectBtn = document.createElement('button');
     injectBtn.type = 'button';
-    injectBtn.textContent = 'Wstrzyknij plik ponownie';
+    injectBtn.textContent = 'Wgraj plik .txt ponownie';
     injectBtn.addEventListener('click', async function () {
-      var res = await injectVisitsFile();
-      detailEl.textContent = res.ok
-        ? 'Wstrzyknieto ' + res.fileName + ' (' + res.draftCount + ' wpisow) — zatwierdz import na stronie.'
-        : (res.reason || 'Nie znaleziono pola pliku.');
+      injectBtn.disabled = true;
+      setBridgeBannerStatus('Wgrywanie ' + (manifest.fileName || 'geocache_visits.txt') + ' do Geocaching.com…');
+      try {
+        var res = await injectVisitsFile();
+        if (res.ok) {
+          setBridgeBannerStatus(formatUploadResultMessage(res, manifest));
+        } else {
+          setBridgeBannerStatus(res.reason || 'Nie udalo sie wgrac pliku.');
+        }
+      } finally {
+        injectBtn.disabled = false;
+      }
     });
 
     var clearBtn = document.createElement('button');
@@ -1486,32 +1704,103 @@
     clearBtn.className = 'gc-bridge-clear-btn';
     clearBtn.textContent = 'Wyczysc paczke';
     clearBtn.addEventListener('click', async function () {
+      bridgeBannerDismissed = true;
       await clearBridgeBundle();
-      banner.remove();
+      var el = document.getElementById('gc-bridge-upload-banner');
+      if (el) el.remove();
+      updatePhotosButtonAppearance(document.getElementById('gc-photos-status-btn'));
     });
 
     actions.appendChild(injectBtn);
     actions.appendChild(clearBtn);
     banner.appendChild(info);
     banner.appendChild(actions);
+    return banner;
+  }
 
-    var target = document.querySelector('main form, #Content form, main, #Content') || document.body;
-    if (target.parentNode && target.tagName === 'FORM') {
-      target.parentNode.insertBefore(banner, target);
-    } else {
-      target.insertBefore(banner, target.firstChild);
+  function ensureBridgeBannerMounted() {
+    if (!isDraftsPage() || bridgeBannerDismissed) return;
+    var manifest = loadManifestSync();
+    if (!manifest || !manifest.visitsText) {
+      var stale = document.getElementById('gc-bridge-upload-banner');
+      if (stale) stale.remove();
+      return;
     }
 
-    // Automatyczne wstrzykniecie geocache_visits.txt, gdy pole pliku pojawi sie w DOM
-    for (var attempt = 0; attempt < 15; attempt++) {
-      var res = await injectVisitsFile();
-      if (res.ok) {
-        detailEl.textContent =
-          'Automatycznie zaladowano ' + res.fileName + ' (' + res.draftCount + ' wpisow, ' + favCount + ' Favow, ' + photoCount + ' zdjec) — kliknij wysylanie draftow!';
-        break;
+    var existing = document.getElementById('gc-bridge-upload-banner');
+    if (existing && existing.isConnected) {
+      if (bridgeBannerStatusText) {
+        var detailEl = document.getElementById('gc-bridge-upload-detail');
+        if (detailEl && detailEl.textContent !== bridgeBannerStatusText) {
+          detailEl.textContent = bridgeBannerStatusText;
+        }
       }
-      await sleep(400);
+      return;
     }
+
+    var banner = createBridgeBannerElement(manifest);
+    var toolbar = document.getElementById('gc-auto-toolbar');
+    var hub = queryFirst(SELECTORS.draftsHub) || document.getElementById('Content') || document.body;
+    if (toolbar && toolbar.parentNode) {
+      toolbar.parentNode.insertBefore(banner, toolbar);
+    } else if (hub) {
+      hub.insertBefore(banner, hub.firstChild);
+    }
+  }
+
+  async function initDraftsUploadBridge() {
+    if (!isDraftsPage() || bridgeAutoUploadStarted) return;
+    bridgeAutoUploadStarted = true;
+    injectStyles();
+
+    var manifest = await loadManifestAsync();
+    if (!manifest || !manifest.visitsText) return;
+
+    await syncFavsFromManifestIfNeeded(manifest);
+    updatePhotosButtonAppearance(document.getElementById('gc-photos-status-btn'));
+
+    var favCount = Array.isArray(manifest.favoriteCodes) ? manifest.favoriteCodes.length : 0;
+    var photoCount = manifest.totalPhotos || 0;
+    var injectedBundleId = await gmGetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
+    var alreadyInjected = Boolean(manifest.bundleId) && injectedBundleId === manifest.bundleId;
+
+    if (alreadyInjected) {
+      setBridgeBannerStatus(
+        (manifest.fileName || 'geocache_visits.txt') +
+        ' juz przeslany (' + manifest.draftCount + ' draftow · ' + favCount + ' Favow · ' + photoCount + ' zdjec) — gotowe do "Post all in queue".'
+      );
+      ensureBridgeBannerMounted();
+      return;
+    }
+
+    setBridgeBannerStatus(
+      (manifest.fileName || 'geocache_visits.txt') +
+      ' · ' + manifest.draftCount + ' draftow · ' + favCount + ' Favow · ' + photoCount + ' zdjec — oczekiwanie na zaladowanie strony draftow…'
+    );
+    ensureBridgeBannerMounted();
+
+    // Czekamy az Backbone wyrenderuje #draftsHub z ukrytym input#fileUpload.csv-upload
+    var input = await waitForVisitsFileInput(12000);
+    if (!input) {
+      setBridgeBannerStatus(
+        'Nie wykryto pola #fileUpload na stronie — kliknij "Wgraj plik .txt ponownie", gdy lista draftow sie zaladuje.'
+      );
+      ensureBridgeBannerMounted();
+      return;
+    }
+
+    // Krotka pauza na zakonczenie podpinania listenerow Backbone po renderze
+    await sleep(350);
+    setBridgeBannerStatus('Automatyczne wgrywanie ' + (manifest.fileName || 'geocache_visits.txt') + ' do Geocaching.com…');
+    ensureBridgeBannerMounted();
+
+    var res = await injectVisitsFile();
+    if (res.ok) {
+      setBridgeBannerStatus(formatUploadResultMessage(res, manifest));
+    } else {
+      setBridgeBannerStatus(res.reason || 'Nie udalo sie automatycznie wgrac pliku.');
+    }
+    ensureBridgeBannerMounted();
   }
 
   // --- SEKCJA 4: PASEK PRZYCISKOW NA /account/drafts (ODPORNY NA RE-RENDER) ---
@@ -1588,7 +1877,9 @@
       );
       if (input === null) return;
       var parsed = parseGcCodes(input);
+      activeFavsCache = parsed;
       GM_setValue(FAVS_KEY, parsed);
+      gmSetAsync(FAVS_KEY, parsed);
       updateFavButtonAppearance(favBtn);
       alert(
         parsed.length > 0
@@ -1704,7 +1995,7 @@
   }
 
   function ensureToolbarMounted() {
-    if (!isDraftsListPage()) return;
+    if (!isDraftsPage()) return;
 
     var existing = document.getElementById('gc-auto-toolbar');
     if (existing && existing.isConnected) {
@@ -1742,6 +2033,7 @@
   function syncDraftsPageUi() {
     injectStyles();
     ensureToolbarMounted();
+    ensureBridgeBannerMounted();
     scanAllDrafts();
   }
 
@@ -1792,17 +2084,15 @@
 
   // --- START ---
 
-  if (isDraftsUploadPage()) {
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', mountDraftsUploadBridge);
-    } else {
-      mountDraftsUploadBridge();
-    }
-  } else if (isDraftsListPage()) {
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', startPersistentDraftsWatcher);
-    } else {
+  if (isDraftsPage()) {
+    var initDraftsPage = function () {
       startPersistentDraftsWatcher();
+      initDraftsUploadBridge();
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', initDraftsPage);
+    } else {
+      initDraftsPage();
     }
   }
 
