@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GC Drafts - Auto Scroll, Post & GeoDraft Bridge
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.1.0
+// @version      3.1.1
 // @description  Dodaje autoscroll listy draftow, kolejke logowania, automatyczne Favy, upload zdjec oraz bezposredni mostek z GeoDraft Studio (draft.geopyra.pl).
 // @author       sernikk (+GeoDraft Studio)
 // @match        https://draft.geopyra.pl/*
@@ -20,6 +20,8 @@
 // @grant        GM.deleteValue
 // @grant        GM.listValues
 // @grant        GM_openInTab
+// @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
 // @grant        unsafeWindow
 // @run-at       document-idle
 // ==/UserScript==
@@ -27,7 +29,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.1.0';
+  var SCRIPT_VERSION = '3.1.1';
 
   // Klucze kolejki i Favow (kompatybilne z GC-scripts v2.x)
   var QUEUE_KEY = 'gc_auto_post_queue_v1';
@@ -121,14 +123,169 @@
   // CZESC 1: STRONA GEODRAFT STUDIO (draft.geopyra.pl / localhost / preview)
   // =========================================================================
   if (!isGeocaching) {
-    // Zapamietaj adres GeoDraft Studio, zeby przycisk na geocaching.com otwieral wlasciwa instancje
-    try {
-      var currentStudioUrl = window.location.origin + '/';
-      gmSetAsync(STUDIO_URL_KEY, currentStudioUrl);
-      GM_setValue(STUDIO_URL_KEY, currentStudioUrl);
-    } catch (e) {
-      // ignore
+    var pageSupportsReverseBridge = false;
+    var fallbackBannerId = 'gc-bridge-incoming-fallback-banner';
+
+    // Zapamietaj adres GeoDraft Studio (tylko jesli strona to rzeczywiscie GeoDraft Studio)
+    var isKnownStudioHost =
+      host === 'draft.geopyra.pl' ||
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host.indexOf('ais-dev-') === 0 ||
+      host.indexOf('ais-pre-') === 0 ||
+      (document.title && document.title.toLowerCase().indexOf('geodraft') !== -1);
+
+    if (isKnownStudioHost) {
+      try {
+        var currentStudioUrl = window.location.origin + '/';
+        gmSetAsync(STUDIO_URL_KEY, currentStudioUrl);
+        GM_setValue(STUDIO_URL_KEY, currentStudioUrl);
+      } catch (e) {
+        // ignore
+      }
     }
+
+    var removeFallbackBanner = function () {
+      var el = document.getElementById(fallbackBannerId);
+      if (el) el.remove();
+    };
+
+    var clearPendingIncoming = async function (ackId) {
+      var currentRaw = await gmGetAsync(INCOMING_DRAFTS_KEY, '');
+      var currentParsed = safeParse(currentRaw);
+      if (!ackId || !currentParsed || currentParsed.transferId === ackId) {
+        await gmDeleteAsync(INCOMING_DRAFTS_KEY);
+        try {
+          GM_deleteValue(INCOMING_DRAFTS_KEY);
+        } catch (e) {
+          // ignore
+        }
+      }
+      removeFallbackBanner();
+    };
+
+    var injectIncomingIntoLegacyStudio = function (payload) {
+      var input = document.querySelector('input[type="file"][accept*=".txt"]');
+      if (!input) return false;
+
+      var pageWin = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+      var file;
+      try {
+        file = new pageWin.File([payload.visitsText], 'geocaching_drafts.txt', {
+          type: 'text/plain;charset=utf-8',
+          lastModified: Date.now()
+        });
+      } catch (e) {
+        file = new File([payload.visitsText], 'geocaching_drafts.txt', {
+          type: 'text/plain;charset=utf-8',
+          lastModified: Date.now()
+        });
+      }
+
+      var dt;
+      try {
+        dt = new pageWin.DataTransfer();
+        dt.items.add(file);
+      } catch (e) {
+        dt = new DataTransfer();
+        dt.items.add(file);
+      }
+
+      var proto = (pageWin && pageWin.HTMLInputElement && pageWin.HTMLInputElement.prototype)
+        || window.HTMLInputElement.prototype;
+      var desc = Object.getOwnPropertyDescriptor(proto, 'files');
+      if (desc && desc.set) {
+        try {
+          desc.set.call(input, dt.files);
+        } catch (e) {
+          input.files = dt.files;
+        }
+      } else {
+        input.files = dt.files;
+      }
+
+      var EventCtor = (pageWin && typeof pageWin.Event === 'function') ? pageWin.Event : Event;
+      try {
+        input.dispatchEvent(new EventCtor('change', { bubbles: true, cancelable: true }));
+      } catch (e) {
+        input.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
+      }
+      return true;
+    };
+
+    var mountLegacyFallbackBannerIfNeeded = function (payload) {
+      if (pageSupportsReverseBridge || !payload || !payload.visitsText) return;
+      if (!document.body) return;
+      var existing = document.getElementById(fallbackBannerId);
+      if (existing && existing.getAttribute('data-transfer-id') === payload.transferId) return;
+      if (existing) existing.remove();
+
+      var hasFileInput = Boolean(document.querySelector('input[type="file"][accept*=".txt"]'));
+      var box = document.createElement('div');
+      box.id = fallbackBannerId;
+      box.setAttribute('data-transfer-id', payload.transferId);
+      box.style.cssText =
+        'position:fixed;bottom:16px;left:16px;z-index:999999;max-width:420px;background:#ffffff;color:#0f172a;border:2px solid #3D6B59;border-radius:12px;padding:12px 14px;box-shadow:0 12px 32px rgba(15,23,42,0.22);font-family:system-ui,-apple-system,sans-serif;font-size:12px;line-height:1.45;';
+
+      var title = document.createElement('div');
+      title.style.cssText = 'font-weight:700;font-size:13px;color:#14532d;margin-bottom:4px;';
+      title.textContent = 'GeoDraft Bridge - odebrano ' + (payload.draftCount || 0) + ' draftow z Geocaching.com';
+
+      var desc = document.createElement('div');
+      desc.style.cssText = 'color:#475569;margin-bottom:10px;';
+      desc.textContent = hasFileInput
+        ? 'Ta wersja strony nie ma jeszcze automatycznego odbioru mostka. Kliknij ponizej, aby wczytac drafty od razu:'
+        : 'Wpisz haslo dostepu, a nastepnie kliknij "Wczytaj teraz" lub pobierz plik .txt:';
+
+      var actions = document.createElement('div');
+      actions.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;';
+
+      var loadBtn = document.createElement('button');
+      loadBtn.type = 'button';
+      loadBtn.textContent = 'Wczytaj teraz (' + (payload.draftCount || 0) + ')';
+      loadBtn.style.cssText = 'height:32px;padding:0 12px;border-radius:7px;border:none;background:#3D6B59;color:#fff;font-weight:600;font-size:12px;cursor:pointer;';
+      loadBtn.addEventListener('click', async function () {
+        var ok = injectIncomingIntoLegacyStudio(payload);
+        if (ok) {
+          await clearPendingIncoming(payload.transferId);
+        } else {
+          alert('Najpierw wpisz haslo dostepu w GeoDraft Studio, a potem kliknij "Wczytaj teraz".');
+        }
+      });
+
+      var dlBtn = document.createElement('button');
+      dlBtn.type = 'button';
+      dlBtn.textContent = 'Pobierz .txt';
+      dlBtn.style.cssText = 'height:32px;padding:0 10px;border-radius:7px;border:1px solid #cbd5e1;background:#f8fafc;color:#334155;font-weight:600;font-size:12px;cursor:pointer;';
+      dlBtn.addEventListener('click', function () {
+        var blob = new Blob([payload.visitsText], { type: 'text/plain;charset=utf-8' });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = 'geocaching_drafts.txt';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      });
+
+      var closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.textContent = '✕';
+      closeBtn.title = 'Zamknij i wyczysc';
+      closeBtn.style.cssText = 'height:32px;width:32px;border-radius:7px;border:1px solid #e2e8f0;background:transparent;color:#64748b;font-weight:700;cursor:pointer;margin-left:auto;';
+      closeBtn.addEventListener('click', function () {
+        clearPendingIncoming(payload.transferId);
+      });
+
+      actions.appendChild(loadBtn);
+      actions.appendChild(dlBtn);
+      actions.appendChild(closeBtn);
+      box.appendChild(title);
+      box.appendChild(desc);
+      box.appendChild(actions);
+      document.body.appendChild(box);
+    };
 
     var announceReady = function () {
       document.dispatchEvent(
@@ -141,7 +298,7 @@
       );
     };
 
-    var notifyIncomingDraftsIfPending = async function () {
+    var notifyIncomingDraftsIfPending = async function (allowFallbackUi) {
       try {
         var raw = await gmGetAsync(INCOMING_DRAFTS_KEY, '');
         var parsed = safeParse(raw);
@@ -151,6 +308,15 @@
               detail: JSON.stringify(parsed)
             })
           );
+          if (allowFallbackUi && !pageSupportsReverseBridge) {
+            setTimeout(function () {
+              if (!pageSupportsReverseBridge) {
+                mountLegacyFallbackBannerIfNeeded(parsed);
+              }
+            }, 1400);
+          }
+        } else {
+          removeFallbackBanner();
         }
       } catch (e) {
         // ignore
@@ -167,18 +333,45 @@
 
     document.addEventListener(EVT_PING, function () {
       announceReady();
-      notifyIncomingDraftsIfPending();
+      notifyIncomingDraftsIfPending(false);
     });
 
     window.addEventListener('focus', function () {
-      notifyIncomingDraftsIfPending();
+      notifyIncomingDraftsIfPending(true);
     });
 
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden) {
-        notifyIncomingDraftsIfPending();
+        notifyIncomingDraftsIfPending(true);
       }
     });
+
+    // Natychmiastowe powiadomienie miedzy kartami (bez koniecznosci odswiezania lub ponownego logowania)
+    if (typeof GM_addValueChangeListener === 'function') {
+      try {
+        GM_addValueChangeListener(INCOMING_DRAFTS_KEY, function (_name, _oldVal, newVal) {
+          var parsed = safeParse(newVal);
+          if (parsed && parsed.transferId && typeof parsed.visitsText === 'string') {
+            document.dispatchEvent(
+              new CustomEvent(EVT_INCOMING_DRAFTS, {
+                detail: JSON.stringify(parsed)
+              })
+            );
+            if (!pageSupportsReverseBridge) {
+              setTimeout(function () {
+                if (!pageSupportsReverseBridge) {
+                  mountLegacyFallbackBannerIfNeeded(parsed);
+                }
+              }, 1400);
+            }
+          } else {
+            removeFallbackBanner();
+          }
+        });
+      } catch (e) {
+        // ignore listener errors
+      }
+    }
 
     document.addEventListener(EVT_REQUEST, async function (ev) {
       var req = safeParse(ev.detail);
@@ -186,6 +379,8 @@
 
       try {
         if (req.action === 'pull-incoming-drafts') {
+          pageSupportsReverseBridge = true;
+          removeFallbackBanner();
           var rawIncoming = await gmGetAsync(INCOMING_DRAFTS_KEY, '');
           var parsedIncoming = safeParse(rawIncoming);
           if (parsedIncoming && parsedIncoming.transferId && typeof parsedIncoming.visitsText === 'string') {
@@ -197,17 +392,9 @@
         }
 
         if (req.action === 'ack-incoming-drafts') {
+          pageSupportsReverseBridge = true;
           var ackId = req.payload && req.payload.transferId;
-          var currentRaw = await gmGetAsync(INCOMING_DRAFTS_KEY, '');
-          var currentParsed = safeParse(currentRaw);
-          if (!ackId || !currentParsed || currentParsed.transferId === ackId) {
-            await gmDeleteAsync(INCOMING_DRAFTS_KEY);
-            try {
-              GM_deleteValue(INCOMING_DRAFTS_KEY);
-            } catch (e) {
-              // ignore
-            }
-          }
+          await clearPendingIncoming(ackId);
           reply(req.requestId, true, { acked: true });
           return;
         }
@@ -292,7 +479,7 @@
     });
 
     announceReady();
-    notifyIncomingDraftsIfPending();
+    notifyIncomingDraftsIfPending(true);
     return;
   }
 
@@ -2726,6 +2913,25 @@
           GM_setValue(INCOMING_DRAFTS_KEY, serializedPayload);
         } catch (e) {
           // ignore sync fallback error
+        }
+
+        // Sprawdz przez chwile, czy juz otwarta i odblokowana karta GeoDraft Studio odebrala paczke na zywo
+        sendToStudioBtn.textContent = 'Przekazywanie (' + bundle.records.length + ')…';
+        var claimedByOpenTab = false;
+        for (var waitStep = 0; waitStep < 6; waitStep++) {
+          await sleep(150);
+          var checkRaw = await gmGetAsync(INCOMING_DRAFTS_KEY, '');
+          var checkParsed = safeParse(checkRaw);
+          if (!checkParsed || checkParsed.transferId !== transferPayload.transferId) {
+            claimedByOpenTab = true;
+            break;
+          }
+        }
+
+        if (claimedByOpenTab) {
+          sendToStudioBtn.textContent = '✓ Przekazano (' + bundle.records.length + ') - wroc do GeoDraft Studio';
+          await sleep(2800);
+          return;
         }
 
         var targetUrl = await resolveStudioTargetUrl();
