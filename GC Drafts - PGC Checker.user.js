@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         GC Drafts - PGC Checker + Auto Scroll, Post & GeoDraft Bridge
+// @name         GC Drafts - Auto Scroll, Post & GeoDraft Bridge
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.0.4
-// @description  Dodaje link Project-GC Challenge Checker, autoscroll listy draftow, kolejke logowania, automatyczne Favy, upload zdjec oraz bezposredni mostek z GeoDraft Studio (draft.geopyra.pl).
+// @version      3.0.6
+// @description  Dodaje autoscroll listy draftow, kolejke logowania, automatyczne Favy, upload zdjec oraz bezposredni mostek z GeoDraft Studio (draft.geopyra.pl).
 // @author       sernikk (+GeoDraft Studio)
 // @match        https://draft.geopyra.pl/*
 // @match        http://localhost:3000/*
@@ -27,8 +27,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.0.4';
-  var CHECKER_BASE = 'https://project-gc.com/Challenges/';
+  var SCRIPT_VERSION = '3.0.6';
 
   // Klucze kolejki i Favow (kompatybilne z GC-scripts v2.x)
   var QUEUE_KEY = 'gc_auto_post_queue_v1';
@@ -208,6 +207,10 @@
         if (req.action === 'clear') {
           await gmDeleteAsync(MANIFEST_KEY);
           await gmDeleteAsync(PHOTO_DONE_CODES_KEY);
+          await gmSetAsync(FAVS_KEY, []);
+          await gmSetAsync(FAV_AWARDED_KEY, []);
+          await gmSetAsync(FAV_FAILED_KEY, []);
+          await gmSetAsync(FAVS_SYNCED_BUNDLE_KEY, '');
           await cleanupOldPhotos(new Set());
           reply(req.requestId, true, { cleared: true });
           return;
@@ -282,6 +285,8 @@
   var bridgeAutoUploadStarted = false;
   var activeManifestCache = null;
   var activeFavsCache = null;
+  var hadDraftItemsOnPage = false;
+  var isAutoClearingEmpty = false;
 
   function randInt(min, max) {
     return Math.floor(Math.random() * (max - min + 1)) + min;
@@ -464,13 +469,19 @@
 
   async function clearBridgeBundle() {
     activeManifestCache = null;
+    clearFavData();
     await gmDeleteAsync(MANIFEST_KEY);
     await gmDeleteAsync(PHOTO_DONE_CODES_KEY);
     await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
+    await gmSetAsync(FAVS_KEY, []);
+    await gmSetAsync(FAV_AWARDED_KEY, []);
+    await gmSetAsync(FAV_FAILED_KEY, []);
     await gmSetAsync(FAVS_SYNCED_BUNDLE_KEY, '');
     await gmSetAsync(PHOTO_UPLOADED_KEY, []);
     await gmSetAsync(PHOTO_FAILED_KEY, []);
     await cleanupOldPhotos(new Set());
+    updateFavButtonAppearance(document.getElementById('gc-favs-config-btn'));
+    updatePhotosButtonAppearance(document.getElementById('gc-photos-status-btn'));
   }
 
   function getQueuedPhotosSummary() {
@@ -1060,10 +1071,6 @@
     var style = document.createElement('style');
     style.id = 'gc-drafts-auto-style';
     style.textContent = [
-      '.challenge-checker-link { margin-right: 3rem; display: inline-flex; flex-direction: column; align-items: center; justify-content: center; text-decoration: none; }',
-      '.challenge-checker-link .icon { display: block; }',
-      '.challenge-checker-link .pgc-label { font-size: 9px; line-height: 1; margin-top: 2px; }',
-
       '#gc-auto-toolbar {',
       '  display: flex !important;',
       '  flex-wrap: wrap !important;',
@@ -1197,12 +1204,7 @@
     document.head.appendChild(style);
   }
 
-  // --- SEKCJA 1: PGC CHECKER ---
-
-  function isChallengeCache(titleEl) {
-    if (!titleEl) return false;
-    return (titleEl.textContent || '').toLowerCase().indexOf('challenge') !== -1;
-  }
+  // --- SEKCJA 1: POMOCNIKI LISTY DRAFTOW ---
 
   function getGcCodeFromDraftItem(itemEl) {
     if (!itemEl) return null;
@@ -1219,46 +1221,16 @@
     return anyLink ? extractGcFromUrl(anyLink.href) : null;
   }
 
-  function addCheckerButtonToDraftItem(itemEl) {
-    if (!itemEl || itemEl.dataset.challengeCheckerProcessed === '1') return;
-
-    var titleEl = queryFirst(SELECTORS.draftTitle, itemEl);
-    if (!titleEl) return;
-
-    itemEl.dataset.challengeCheckerProcessed = '1';
-    if (!isChallengeCache(titleEl)) return;
-
-    var gcCode = getGcCodeFromDraftItem(itemEl);
+  function removeFavCode(gcCode) {
     if (!gcCode) return;
-
-    var actions = queryFirst(SELECTORS.draftItemActions, itemEl);
-    if (!actions || actions.querySelector('.challenge-checker-link')) return;
-
-    var link = document.createElement('a');
-    link.href = CHECKER_BASE + encodeURIComponent(gcCode);
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    link.className = 'btn-icon challenge-checker-link';
-    link.title = 'Project-GC challenge checker';
-    link.innerHTML =
-      '<svg class="icon" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">' +
-      '<circle cx="12" cy="12" r="10" stroke="currentColor" fill="none" stroke-width="2"></circle>' +
-      '<line x1="12" y1="7" x2="12" y2="13" stroke="currentColor" stroke-width="2"></line>' +
-      '<circle cx="12" cy="17" r="1.5" fill="currentColor"></circle>' +
-      '</svg>' +
-      '<span class="pgc-label" aria-hidden="true">PGC</span>' +
-      '<span class="visuallyhidden">Challenge checker</span>';
-
-    var deleteBtn = actions.querySelector('.js-delete, button[title="Delete"]');
-    if (deleteBtn) {
-      actions.insertBefore(link, deleteBtn);
-    } else {
-      actions.appendChild(link);
-    }
-  }
-
-  function scanAllDrafts() {
-    queryAllFirst(SELECTORS.draftItem).forEach(addCheckerButtonToDraftItem);
+    var upper = gcCode.toUpperCase();
+    var current = getFavList();
+    var next = current.filter(function (c) { return c !== upper; });
+    if (next.length === current.length) return;
+    activeFavsCache = next;
+    GM_setValue(FAVS_KEY, next);
+    gmSetAsync(FAVS_KEY, next);
+    updateFavButtonAppearance(document.getElementById('gc-favs-config-btn'));
   }
 
   // --- SEKCJA 2: AUTO SCROLL + KOLEJKA LOGOWANIA ---
@@ -1395,7 +1367,6 @@
     var maxSteps = opts.maxSteps || 60;
 
     if (document.documentElement.scrollHeight <= window.innerHeight + 20) {
-      scanAllDrafts();
       return getDraftUrlsFromList();
     }
 
@@ -1436,7 +1407,6 @@
     }
 
     window.scrollTo({ top: 0, behavior: 'instant' });
-    scanAllDrafts();
     return getDraftUrlsFromList();
   }
 
@@ -1866,33 +1836,7 @@
     var bar = document.createElement('div');
     bar.id = 'gc-auto-toolbar';
 
-    // 1. Scroll & PGC Checker
-    var scrollBtn = document.createElement('button');
-    scrollBtn.id = 'gc-scroll-and-pgc-btn';
-    scrollBtn.type = 'button';
-    scrollBtn.className = 'gc-auto-btn gc-auto-btn-utility';
-    scrollBtn.textContent = '↓ Scroll & PGC';
-    scrollBtn.title = 'Przewin wszystkie drafty i dodaj linki Project-GC Challenge Checker';
-
-    scrollBtn.addEventListener('click', async function () {
-      if (isToolbarBusy) return;
-      isToolbarBusy = true;
-      var originalText = scrollBtn.textContent;
-      setToolbarDisabled(true);
-
-      try {
-        var urls = await scrollAllDraftsIntoView(function (count, step) {
-          scrollBtn.textContent = 'Przewijanie (' + step + ') — ' + count + '…';
-        });
-        alert('Gotowe: zaladowano ' + urls.length + ' draftow i zaktualizowano linki PGC Checker.');
-      } finally {
-        isToolbarBusy = false;
-        setToolbarDisabled(false);
-        scrollBtn.textContent = originalText;
-      }
-    });
-
-    // 2. Favy (GC Favorite Point)
+    // 1. Favy (GC Favorite Point)
     var favBtn = document.createElement('button');
     favBtn.id = 'gc-favs-config-btn';
     favBtn.type = 'button';
@@ -2012,7 +1956,6 @@
       }
     });
 
-    bar.appendChild(scrollBtn);
     bar.appendChild(favBtn);
     bar.appendChild(photosBtn);
     bar.appendChild(postBtn);
@@ -2080,11 +2023,58 @@
     }
   }
 
+  function checkDraftsEmptiedCleanup() {
+    if (!isDraftsPage()) return;
+    var itemsCount = queryAllFirst(SELECTORS.draftItem).length;
+    if (itemsCount > 0) {
+      hadDraftItemsOnPage = true;
+      return;
+    }
+
+    var isEmptyVisible = Boolean(document.querySelector('#draftList .drafts-empty'));
+    if (hadDraftItemsOnPage && isEmptyVisible && !isAutoClearingEmpty) {
+      hadDraftItemsOnPage = false;
+      isAutoClearingEmpty = true;
+      bridgeBannerDismissed = true;
+      clearBridgeBundle().then(function () {
+        var banner = document.getElementById('gc-bridge-upload-banner');
+        if (banner) banner.remove();
+        isAutoClearingEmpty = false;
+      }).catch(function () {
+        isAutoClearingEmpty = false;
+      });
+    }
+  }
+
+  function bindDraftDeleteSyncListener() {
+    var root = document.getElementById('Content') || document.body;
+    if (!root || root.dataset.gcDeleteSyncBound === '1') return;
+    root.dataset.gcDeleteSyncBound = '1';
+
+    root.addEventListener('click', function (ev) {
+      var target = ev.target && ev.target.closest ? ev.target.closest('button, a') : null;
+      if (!target || target.closest('#gc-auto-toolbar, #gc-bridge-upload-banner')) return;
+
+      var itemEl = target.closest('.draft-item, li[code^="GC"]');
+      if (itemEl && (target.classList.contains('js-delete') || /delete|usun/i.test((target.title || '') + ' ' + (target.getAttribute('aria-label') || '') + ' ' + (target.className || '')))) {
+        var gcCode = getGcCodeFromDraftItem(itemEl);
+        if (gcCode) {
+          setTimeout(function () {
+            if (!itemEl.isConnected) {
+              removeFavCode(gcCode);
+            }
+          }, 900);
+        }
+      }
+    }, true);
+  }
+
   function syncDraftsPageUi() {
     injectStyles();
     ensureToolbarMounted();
     ensureBridgeBannerMounted();
-    scanAllDrafts();
+    bindDraftDeleteSyncListener();
+    checkDraftsEmptiedCleanup();
   }
 
   function scheduleDraftsUiSync() {
