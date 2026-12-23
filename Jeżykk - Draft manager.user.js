@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         GC Drafts - Auto Scroll, Post & Jezykk Bridge
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.3.0
-// @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
-// @author       sernikk (+Jeżykk)
+// @version      3.2.0
+// @description  Dodaje autoscroll listy draftow, kolejke logowania, automatyczne Favy, upload zdjec oraz bezposredni mostek z Jezykk (draft.geopyra.pl).
+// @author       sernikk (+Jezykk)
 // @match        https://draft.geopyra.pl/*
 // @match        https://www.geocaching.com/account/drafts*
 // @match        https://www.geocaching.com/live/geocache/*/draft/*/compose*
+// @match        https://www.geocaching.com/geocache/*
+// @match        https://www.geocaching.com/live/geocache/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
@@ -17,6 +19,7 @@
 // @grant        GM.listValues
 // @grant        GM_openInTab
 // @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
 // @grant        unsafeWindow
 // @run-at       document-idle
 // ==/UserScript==
@@ -24,15 +27,9 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.3.0';
+  var SCRIPT_VERSION = '3.2.0';
 
-  // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
-  var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
-  var STUDIO_HOSTS = ["draft.geopyra.pl"];
-  var LAST_STUDIO_ORIGIN_KEY = 'jezykk_last_studio_origin_v1';
-  var STUDIO_WINDOW_NAME = 'jezykk_draft_manager';
-
-  // Klucze kolejki i Favów (kompatybilne z GC-scripts v2.x)
+  // Klucze kolejki i Favow (kompatybilne z GC-scripts v2.x)
   var QUEUE_KEY = 'gc_auto_post_queue_v1';
   var FAILED_KEY = 'gc_auto_post_failed_v1';
   var ACTIVE_KEY = 'gc_auto_post_active_v1';
@@ -41,7 +38,7 @@
   var FAV_AWARDED_KEY = 'gc_auto_post_fav_awarded_v1';
   var FAV_FAILED_KEY = 'gc_auto_post_fav_failed_v1';
 
-  // Klucze mostka Jeżykk i zdjęć
+  // Klucze mostka GeoDraft Studio i zdjec
   var MANIFEST_KEY = 'geodraft_bridge_manifest_v1';
   var PHOTO_KEY_PREFIX = 'geodraft_bridge_photo_';
   var PHOTO_DONE_CODES_KEY = 'geodraft_bridge_done_codes_v1';
@@ -50,8 +47,9 @@
   var PHOTO_UPLOADED_KEY = 'gc_auto_post_photo_uploaded_v1';
   var PHOTO_FAILED_KEY = 'gc_auto_post_photo_failed_v1';
 
-  // Klucz mostka odwrotnego (geocaching.com/account/drafts -> Jeżykk)
+  // Klucze mostka odwrotnego (geocaching.com/account/drafts -> draft.geopyra.pl)
   var INCOMING_DRAFTS_KEY = 'geodraft_bridge_incoming_drafts_v1';
+  var STUDIO_URL = 'https://draft.geopyra.pl/';
 
   var EVT_PING = 'geodraft-bridge:ping';
   var EVT_READY = 'geodraft-bridge:ready';
@@ -61,7 +59,7 @@
 
   var host = window.location.hostname.toLowerCase();
   var isGeocaching = host === 'www.geocaching.com' || host.endsWith('.geocaching.com');
-  var isStudioHost = STUDIO_HOSTS.indexOf(host) !== -1;
+  var isGeopyra = host === 'draft.geopyra.pl';
 
   function safeParse(raw) {
     if (typeof raw === 'string') {
@@ -105,33 +103,6 @@
     return [];
   }
 
-  function getTargetStudioOrigin() {
-    try {
-      var saved = GM_getValue(LAST_STUDIO_ORIGIN_KEY, '');
-      if (typeof saved === 'string' && /^https?:\/\//i.test(saved)) {
-        var parsed = new URL(saved);
-        if (STUDIO_HOSTS.indexOf(parsed.hostname.toLowerCase()) !== -1) {
-          return parsed.protocol + '//' + parsed.host;
-        }
-      }
-    } catch (e) {
-      // Fallback to default origin
-    }
-    return DEFAULT_STUDIO_ORIGIN;
-  }
-
-  function getTargetStudioUrl() {
-    return getTargetStudioOrigin() + '/';
-  }
-
-  function getTargetStudioHostLabel() {
-    try {
-      return new URL(getTargetStudioUrl()).host;
-    } catch (e) {
-      return 'Jeżykk';
-    }
-  }
-
   async function cleanupOldPhotos(activeKeysSet) {
     try {
       var allKeys = await gmListAsync();
@@ -147,21 +118,16 @@
   }
 
   // =========================================================================
-  // CZĘŚĆ 1: APLIKACJA JEŻYKK (auto-wykrywanie domeny i dwukierunkowy mostek)
+  // CZESC 1: STRONA GEODRAFT STUDIO (https://draft.geopyra.pl/)
   // =========================================================================
-  if (isStudioHost) {
-    // Zapamiętaj ostatnio odwiedzony adres aplikacji na wypadek przyszłej zmiany domeny
-    try {
-      if (window.location.origin && /^https?:\/\//i.test(window.location.origin)) {
-        GM_setValue(LAST_STUDIO_ORIGIN_KEY, window.location.origin);
-        gmSetAsync(LAST_STUDIO_ORIGIN_KEY, window.location.origin);
-      }
-      if (!window.name) {
-        window.name = STUDIO_WINDOW_NAME;
-      }
-    } catch (e) {
-      // ignore storage / window.name issues
-    }
+  if (isGeopyra) {
+    var pageSupportsReverseBridge = false;
+    var fallbackBannerId = 'gc-bridge-incoming-fallback-banner';
+
+    var removeFallbackBanner = function () {
+      var el = document.getElementById(fallbackBannerId);
+      if (el) el.remove();
+    };
 
     var clearPendingIncoming = async function (ackId) {
       var currentRaw = await gmGetAsync(INCOMING_DRAFTS_KEY, '');
@@ -174,6 +140,130 @@
           // ignore
         }
       }
+      removeFallbackBanner();
+    };
+
+    var injectIncomingIntoLegacyStudio = function (payload) {
+      var input = document.querySelector('input[type="file"][accept*=".txt"]');
+      if (!input) return false;
+
+      var pageWin = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+      var file;
+      try {
+        file = new pageWin.File([payload.visitsText], 'geocaching_drafts.txt', {
+          type: 'text/plain;charset=utf-8',
+          lastModified: Date.now()
+        });
+      } catch (e) {
+        file = new File([payload.visitsText], 'geocaching_drafts.txt', {
+          type: 'text/plain;charset=utf-8',
+          lastModified: Date.now()
+        });
+      }
+
+      var dt;
+      try {
+        dt = new pageWin.DataTransfer();
+        dt.items.add(file);
+      } catch (e) {
+        dt = new DataTransfer();
+        dt.items.add(file);
+      }
+
+      var proto = (pageWin && pageWin.HTMLInputElement && pageWin.HTMLInputElement.prototype)
+        || window.HTMLInputElement.prototype;
+      var desc = Object.getOwnPropertyDescriptor(proto, 'files');
+      if (desc && desc.set) {
+        try {
+          desc.set.call(input, dt.files);
+        } catch (e) {
+          input.files = dt.files;
+        }
+      } else {
+        input.files = dt.files;
+      }
+
+      var EventCtor = (pageWin && typeof pageWin.Event === 'function') ? pageWin.Event : Event;
+      try {
+        input.dispatchEvent(new EventCtor('change', { bubbles: true, cancelable: true }));
+      } catch (e) {
+        input.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
+      }
+      return true;
+    };
+
+    var mountLegacyFallbackBannerIfNeeded = function (payload) {
+      if (pageSupportsReverseBridge || !payload || !payload.visitsText) return;
+      if (!document.body) return;
+      var existing = document.getElementById(fallbackBannerId);
+      if (existing && existing.getAttribute('data-transfer-id') === payload.transferId) return;
+      if (existing) existing.remove();
+
+      var hasFileInput = Boolean(document.querySelector('input[type="file"][accept*=".txt"]'));
+      var box = document.createElement('div');
+      box.id = fallbackBannerId;
+      box.setAttribute('data-transfer-id', payload.transferId);
+      box.style.cssText =
+        'position:fixed;bottom:16px;left:16px;z-index:999999;max-width:420px;background:#ffffff;color:#0f172a;border:2px solid #3D6B59;border-radius:12px;padding:12px 14px;box-shadow:0 12px 32px rgba(15,23,42,0.22);font-family:system-ui,-apple-system,sans-serif;font-size:12px;line-height:1.45;';
+
+      var title = document.createElement('div');
+      title.style.cssText = 'font-weight:700;font-size:13px;color:#14532d;margin-bottom:4px;';
+      title.textContent = 'Jezykk Bridge - odebrano ' + (payload.draftCount || 0) + ' draftow z Geocaching.com';
+
+      var desc = document.createElement('div');
+      desc.style.cssText = 'color:#475569;margin-bottom:10px;';
+      desc.textContent = hasFileInput
+        ? 'Ta wersja strony nie ma jeszcze automatycznego odbioru mostka. Kliknij ponizej, aby wczytac drafty od razu:'
+        : 'Odswiez karte Jezykk, a nastepnie kliknij "Wczytaj teraz" lub pobierz plik .txt:';
+
+      var actions = document.createElement('div');
+      actions.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;';
+
+      var loadBtn = document.createElement('button');
+      loadBtn.type = 'button';
+      loadBtn.textContent = 'Wczytaj teraz (' + (payload.draftCount || 0) + ')';
+      loadBtn.style.cssText = 'height:32px;padding:0 12px;border-radius:7px;border:none;background:#94632D;color:#fff;font-weight:600;font-size:12px;cursor:pointer;';
+      loadBtn.addEventListener('click', async function () {
+        var ok = injectIncomingIntoLegacyStudio(payload);
+        if (ok) {
+          await clearPendingIncoming(payload.transferId);
+        } else {
+          alert('Odswiez karte Jezykk (draft.geopyra.pl), a potem kliknij "Wczytaj teraz".');
+        }
+      });
+
+      var dlBtn = document.createElement('button');
+      dlBtn.type = 'button';
+      dlBtn.textContent = 'Pobierz .txt';
+      dlBtn.style.cssText = 'height:32px;padding:0 10px;border-radius:7px;border:1px solid #cbd5e1;background:#f8fafc;color:#334155;font-weight:600;font-size:12px;cursor:pointer;';
+      dlBtn.addEventListener('click', function () {
+        var blob = new Blob([payload.visitsText], { type: 'text/plain;charset=utf-8' });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = 'geocaching_drafts.txt';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      });
+
+      var closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.textContent = '✕';
+      closeBtn.title = 'Zamknij i wyczysc';
+      closeBtn.style.cssText = 'height:32px;width:32px;border-radius:7px;border:1px solid #e2e8f0;background:transparent;color:#64748b;font-weight:700;cursor:pointer;margin-left:auto;';
+      closeBtn.addEventListener('click', function () {
+        clearPendingIncoming(payload.transferId);
+      });
+
+      actions.appendChild(loadBtn);
+      actions.appendChild(dlBtn);
+      actions.appendChild(closeBtn);
+      box.appendChild(title);
+      box.appendChild(desc);
+      box.appendChild(actions);
+      document.body.appendChild(box);
     };
 
     var announceReady = function () {
@@ -187,8 +277,7 @@
       );
     };
 
-    var notifyIncomingDraftsIfPending = async function () {
-      if (document.hidden) return;
+    var notifyIncomingDraftsIfPending = async function (allowFallbackUi) {
       try {
         var raw = await gmGetAsync(INCOMING_DRAFTS_KEY, '');
         var parsed = safeParse(raw);
@@ -198,6 +287,15 @@
               detail: JSON.stringify(parsed)
             })
           );
+          if (allowFallbackUi && !pageSupportsReverseBridge) {
+            setTimeout(function () {
+              if (!pageSupportsReverseBridge) {
+                mountLegacyFallbackBannerIfNeeded(parsed);
+              }
+            }, 1400);
+          }
+        } else {
+          removeFallbackBanner();
         }
       } catch (e) {
         // ignore
@@ -214,24 +312,23 @@
 
     document.addEventListener(EVT_PING, function () {
       announceReady();
-      notifyIncomingDraftsIfPending();
+      notifyIncomingDraftsIfPending(false);
     });
 
     window.addEventListener('focus', function () {
-      notifyIncomingDraftsIfPending();
+      notifyIncomingDraftsIfPending(true);
     });
 
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden) {
-        notifyIncomingDraftsIfPending();
+        notifyIncomingDraftsIfPending(true);
       }
     });
 
-    // Natychmiastowe powiadomienie między kartami - aktywne tylko gdy karta jest na wierzchu
+    // Natychmiastowe powiadomienie miedzy kartami (bez koniecznosci odswiezania lub ponownego logowania)
     if (typeof GM_addValueChangeListener === 'function') {
       try {
         GM_addValueChangeListener(INCOMING_DRAFTS_KEY, function (_name, _oldVal, newVal) {
-          if (document.hidden) return;
           var parsed = safeParse(newVal);
           if (parsed && parsed.transferId && typeof parsed.visitsText === 'string') {
             document.dispatchEvent(
@@ -239,6 +336,15 @@
                 detail: JSON.stringify(parsed)
               })
             );
+            if (!pageSupportsReverseBridge) {
+              setTimeout(function () {
+                if (!pageSupportsReverseBridge) {
+                  mountLegacyFallbackBannerIfNeeded(parsed);
+                }
+              }, 1400);
+            }
+          } else {
+            removeFallbackBanner();
           }
         });
       } catch (e) {
@@ -252,6 +358,8 @@
 
       try {
         if (req.action === 'pull-incoming-drafts') {
+          pageSupportsReverseBridge = true;
+          removeFallbackBanner();
           var rawIncoming = await gmGetAsync(INCOMING_DRAFTS_KEY, '');
           var parsedIncoming = safeParse(rawIncoming);
           if (parsedIncoming && parsedIncoming.transferId && typeof parsedIncoming.visitsText === 'string') {
@@ -263,6 +371,7 @@
         }
 
         if (req.action === 'ack-incoming-drafts') {
+          pageSupportsReverseBridge = true;
           var ackId = req.payload && req.payload.transferId;
           await clearPendingIncoming(ackId);
           reply(req.requestId, true, { acked: true });
@@ -271,7 +380,7 @@
 
         if (req.action === 'push-photo') {
           var p = req.payload || {};
-          if (!p.storageKey || !p.base64) throw new Error('Brak danych zdjęcia.');
+          if (!p.storageKey || !p.base64) throw new Error('Brak danych zdjecia.');
           await gmSetAsync(
             p.storageKey,
             JSON.stringify({ mimeType: p.mimeType, fileName: p.fileName, base64: p.base64 })
@@ -283,7 +392,7 @@
         if (req.action === 'push-manifest') {
           var manifest = req.payload;
           if (!manifest || typeof manifest.visitsText !== 'string') {
-            throw new Error('Nieprawidłowy manifest paczki.');
+            throw new Error('Nieprawidlowy manifest paczki.');
           }
 
           var activeKeys = new Set();
@@ -300,7 +409,7 @@
           await gmSetAsync(PHOTO_DONE_CODES_KEY, JSON.stringify([]));
           await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
 
-          // Automatyczna synchronizacja listy Favów do kolejki GC-scripts
+          // Automatyczna, w pelni oczekiwana synchronizacja listy Favow do kolejki GC-scripts
           var syncedFavs = Array.isArray(manifest.favoriteCodes) ? manifest.favoriteCodes : [];
           await gmSetAsync(FAVS_KEY, syncedFavs);
           try {
@@ -349,7 +458,7 @@
     });
 
     announceReady();
-    notifyIncomingDraftsIfPending();
+    notifyIncomingDraftsIfPending(true);
     return;
   }
 
@@ -358,15 +467,17 @@
   }
 
   // =========================================================================
-  // CZĘŚĆ 2: STRONA GEOCACHING.COM (GC-scripts + mostek + zdjęcia)
+  // CZESC 2: STRONA GEOCACHING.COM (GC-scripts + mostek + zdjecia)
   // =========================================================================
 
   // Selektory z fallbackami na wypadek zmian layoutu Geocaching.com
   var SELECTORS = {
+    draftsHub: ['#draftsHub', '[data-testid="drafts-hub"]', 'main#Content section', 'main'],
     draftList: ['#draftList', '.draft-list', '[data-testid="draft-list"]'],
     draftActionsBar: ['.draft-list-actions', '[data-testid="draft-list-actions"]'],
     draftItem: ['#draftList .draft-item', '.draft-list .draft-item', '[data-testid="draft-item"]', 'li[code^="GC"]'],
     draftContent: ['.draft-content', '[data-testid="draft-content"]'],
+    draftItemActions: ['.draft-actions', '[data-testid="draft-actions"]'],
     draftTitle: ['h2.title', '.draft-content h2', 'h2', 'a.cache_name'],
     composeLink: [
       '.draft-content a[href*="/compose"]',
@@ -416,7 +527,6 @@
   var activeFavsCache = null;
   var hadDraftItemsOnPage = false;
   var isAutoClearingEmpty = false;
-  var studioWindowRef = null;
 
   function randInt(min, max) {
     return Math.floor(Math.random() * (max - min + 1)) + min;
@@ -1086,7 +1196,7 @@
     if (!favBtn) {
       recordFavFailure(
         gcCode,
-        'Brak przycisku Favorite Point (np. inny typ logu, własny kesz lub FP już przyznany)'
+        'Brak przycisku Favorite Point (np. inny typ logu, wlasny kesz lub Fav juz przyznany)'
       );
       return;
     }
@@ -1134,15 +1244,15 @@
 
     if (favs.length > 0 || awarded.length > 0 || favFailed.length > 0) {
       lines.push('');
-      lines.push('--- Podsumowanie FP ---');
-      lines.push('Przyznano FP: ' + awarded.length);
+      lines.push('--- Podsumowanie Favow ---');
+      lines.push('Przyznano Fav: ' + awarded.length);
 
       if (favFailed.length > 0) {
-        lines.push('Nie udało się przyznać FP (' + favFailed.length + '):');
+        lines.push('Nie udalo sie przyznac Fav (' + favFailed.length + '):');
         favFailed.forEach(function (item) {
           lines.push('• ' + item.gc + ' - ' + item.reason);
         });
-        console.warn('[GC Drafts Auto] Lista nieudanych FP:', favFailed);
+        console.warn('[GC Drafts Auto] Lista nieudanych Favow:', favFailed);
       }
 
       if (opts.includePending && remainingQueue.length > 0 && favs.length > 0) {
@@ -1154,7 +1264,7 @@
           }
         });
         if (pendingFavs.length > 0) {
-          lines.push('Nieprzetworzone FP w zatrzymanej kolejce (' + pendingFavs.length + '): ' + pendingFavs.join(', '));
+          lines.push('Nieprzetworzone Favy w zatrzymanej kolejce (' + pendingFavs.length + '): ' + pendingFavs.join(', '));
         }
       }
     }
@@ -1224,14 +1334,14 @@
       '  gap: 6px !important;',
       '  margin: 0 !important;',
       '  padding: 6px 8px !important;',
-      '  background: #FAF8F4 !important;',
-      '  border: 1px solid #E2DDD3 !important;',
-      '  border-radius: 8px !important;',
+      '  background: #fafbfc !important;',
+      '  border: 1px solid #e2e8f0 !important;',
+      '  border-radius: 6px !important;',
       '  box-sizing: border-box !important;',
       '}',
 
       '#gc-auto-panels.gc-auto-floating .gc-auto-bar {',
-      '  box-shadow: 0 4px 16px rgba(24, 24, 27, 0.14) !important;',
+      '  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.14) !important;',
       '}',
 
       '.gc-auto-bar .gc-auto-btn {',
@@ -1239,15 +1349,15 @@
       '  align-items: center !important;',
       '  justify-content: center !important;',
       '  gap: 5px !important;',
-      '  height: 30px !important;',
-      '  padding: 0 11px !important;',
-      '  border-radius: 6px !important;',
-      '  border: 1px solid #D8D1C4 !important;',
-      '  background: #FFFFFF !important;',
-      '  color: #36332E !important;',
+      '  height: 28px !important;',
+      '  padding: 0 10px !important;',
+      '  border-radius: 5px !important;',
+      '  border: 1px solid #d1d5db !important;',
+      '  background: #ffffff !important;',
+      '  color: #374151 !important;',
       '  font-family: inherit !important;',
       '  font-size: 12px !important;',
-      '  font-weight: 600 !important;',
+      '  font-weight: 500 !important;',
       '  line-height: 1 !important;',
       '  text-decoration: none !important;',
       '  cursor: pointer !important;',
@@ -1258,87 +1368,94 @@
       '.gc-auto-bar .gc-auto-btn:active:not(:disabled) { transform: translateY(0.5px) !important; }',
       '.gc-auto-bar .gc-auto-btn:disabled { opacity: 0.45 !important; cursor: not-allowed !important; }',
 
+      '.gc-auto-bar .gc-auto-btn-utility {',
+      '  background: #ffffff !important;',
+      '  border-color: #cbd5e1 !important;',
+      '  color: #334155 !important;',
+      '}',
+      '.gc-auto-bar .gc-auto-btn-utility:hover:not(:disabled) {',
+      '  background: #f1f5f9 !important;',
+      '  border-color: #94a3b8 !important;',
+      '}',
+
       '.gc-auto-bar .gc-auto-btn-fav {',
-      '  background: #FFFFFF !important;',
-      '  border-color: #D8D1C4 !important;',
-      '  color: #36332E !important;',
+      '  background: #ffffff !important;',
+      '  border-color: #d1d5db !important;',
+      '  color: #374151 !important;',
       '}',
       '.gc-auto-bar .gc-auto-btn-fav:hover:not(:disabled) {',
-      '  background: #F4F0E8 !important;',
-      '  border-color: #B9AF9D !important;',
+      '  background: #f3f4f6 !important;',
+      '  border-color: #9ca3af !important;',
       '}',
       '.gc-auto-bar .gc-auto-btn-fav.has-favs {',
-      '  background: #F0FDF4 !important;',
-      '  border-color: #86EFAC !important;',
-      '  color: #166534 !important;',
+      '  background: #f0f9ff !important;',
+      '  border-color: #7dd3fc !important;',
+      '  color: #0369a1 !important;',
       '}',
       '.gc-auto-bar .gc-auto-btn-fav.has-favs:hover:not(:disabled) {',
-      '  background: #DCFCE7 !important;',
-      '  border-color: #4ADE80 !important;',
+      '  background: #e0f2fe !important;',
+      '  border-color: #38bdf8 !important;',
       '}',
 
       '.gc-auto-bar .gc-auto-btn-photos {',
-      '  background: #FFFFFF !important;',
-      '  border-color: #D8D1C4 !important;',
-      '  color: #36332E !important;',
+      '  background: #ffffff !important;',
+      '  border-color: #d1d5db !important;',
+      '  color: #374151 !important;',
       '}',
       '.gc-auto-bar .gc-auto-btn-photos:hover:not(:disabled) {',
-      '  background: #F4F0E8 !important;',
-      '  border-color: #B9AF9D !important;',
+      '  background: #f3f4f6 !important;',
+      '  border-color: #9ca3af !important;',
       '}',
       '.gc-auto-bar .gc-auto-btn-photos.has-photos {',
-      '  background: #F7EFE4 !important;',
-      '  border-color: #D2B187 !important;',
-      '  color: #7A4F20 !important;',
+      '  background: #ecfdf5 !important;',
+      '  border-color: #6ee7b7 !important;',
+      '  color: #065f46 !important;',
       '}',
       '.gc-auto-bar .gc-auto-btn-photos.has-photos:hover:not(:disabled) {',
-      '  background: #EFE2CF !important;',
-      '  border-color: #B58852 !important;',
+      '  background: #d1fae5 !important;',
+      '  border-color: #34d399 !important;',
       '}',
 
       '.gc-auto-bar .gc-auto-btn-primary {',
-      '  background: #FBF4E8 !important;',
-      '  border-color: #C79B63 !important;',
-      '  color: #7A4F20 !important;',
+      '  background: #fffbeb !important;',
+      '  border-color: #f59e0b !important;',
+      '  color: #92400e !important;',
       '}',
       '.gc-auto-bar .gc-auto-btn-primary:hover:not(:disabled) {',
-      '  background: #F4E6CE !important;',
-      '  border-color: #94632D !important;',
+      '  background: #fef3c7 !important;',
+      '  border-color: #d97706 !important;',
       '}',
 
       '.gc-auto-bar .gc-auto-btn-studio {',
-      '  background: #94632D !important;',
-      '  border-color: #94632D !important;',
-      '  color: #FFFFFF !important;',
+      '  background: #3D6B59 !important;',
+      '  border-color: #3D6B59 !important;',
+      '  color: #ffffff !important;',
       '}',
       '.gc-auto-bar .gc-auto-btn-studio:hover:not(:disabled) {',
-      '  background: #7A5022 !important;',
-      '  border-color: #7A5022 !important;',
+      '  background: #2f5546 !important;',
+      '  border-color: #2f5546 !important;',
       '}',
 
-      '#gc-studio-toolbar .gc-auto-btn-danger {',
-      '  margin-left: auto !important;',
-      '}',
       '.gc-auto-bar .gc-auto-btn-danger {',
-      '  background: #FFFFFF !important;',
-      '  border-color: #E5C5C5 !important;',
-      '  color: #B91C1C !important;',
+      '  background: #ffffff !important;',
+      '  border-color: #e5c5c5 !important;',
+      '  color: #b91c1c !important;',
       '}',
       '.gc-auto-bar .gc-auto-btn-danger:hover:not(:disabled) {',
-      '  background: #FEF2F2 !important;',
-      '  border-color: #EF4444 !important;',
-      '  color: #991B1B !important;',
+      '  background: #fef2f2 !important;',
+      '  border-color: #ef4444 !important;',
+      '  color: #991b1b !important;',
       '}',
 
       '#gc-bridge-upload-banner {',
       '  width: 100% !important;',
       '  box-sizing: border-box !important;',
       '  margin: 10px 0 6px 0 !important;',
-      '  padding: 9px 12px !important;',
-      '  background: #FAF5EC !important;',
-      '  border: 1px solid #DECBB2 !important;',
-      '  border-radius: 8px !important;',
-      '  color: #5C3B17 !important;',
+      '  padding: 8px 12px !important;',
+      '  background: #f0fdf4 !important;',
+      '  border: 1px solid #bbf7d0 !important;',
+      '  border-radius: 6px !important;',
+      '  color: #14532d !important;',
       '  font-family: system-ui, -apple-system, sans-serif !important;',
       '  font-size: 12px !important;',
       '  display: flex !important;',
@@ -1349,27 +1466,19 @@
       '}',
       '#gc-bridge-upload-banner button {',
       '  height: 28px !important;',
-      '  padding: 0 11px !important;',
-      '  border-radius: 6px !important;',
-      '  border: 1px solid #94632D !important;',
-      '  background: #94632D !important;',
-      '  color: #FFFFFF !important;',
+      '  padding: 0 10px !important;',
+      '  border-radius: 5px !important;',
+      '  border: 1px solid #3D6B59 !important;',
+      '  background: #3D6B59 !important;',
+      '  color: #ffffff !important;',
       '  font-size: 12px !important;',
-      '  font-weight: 600 !important;',
+      '  font-weight: 500 !important;',
       '  cursor: pointer !important;',
       '}',
-      '#gc-bridge-upload-banner button:hover:not(:disabled) {',
-      '  background: #7A5022 !important;',
-      '  border-color: #7A5022 !important;',
-      '}',
       '#gc-bridge-upload-banner button.gc-bridge-clear-btn {',
-      '  background: #FFFFFF !important;',
-      '  border-color: #E5C5C5 !important;',
-      '  color: #B91C1C !important;',
-      '}',
-      '#gc-bridge-upload-banner button.gc-bridge-clear-btn:hover:not(:disabled) {',
-      '  background: #FEF2F2 !important;',
-      '  border-color: #EF4444 !important;',
+      '  background: #ffffff !important;',
+      '  border-color: #e5c5c5 !important;',
+      '  color: #b91c1c !important;',
       '}'
     ].join('\n');
     document.head.appendChild(style);
@@ -2259,7 +2368,7 @@
     if (remaining.length > 0) {
       location.assign(remaining[0]);
     } else {
-      await finishQueueAndCleanup('Wszystkie drafty z kolejki zostały wysłane. Lista FP i zdjęć została wyczyszczona.');
+      await finishQueueAndCleanup('Wszystkie drafty z kolejki zostaly wyslane. Lista Favow i zdjec zostala wyczyszczona.');
     }
   }
 
@@ -2271,7 +2380,7 @@
 
     var queue = GM_getValue(QUEUE_KEY, []);
     if (!queue.length) {
-      await finishQueueAndCleanup('Kolejka draftów zakończona. Lista FP i zdjęć została wyczyszczona.');
+      await finishQueueAndCleanup('Kolejka draftow zakonczona. Lista Favow i zdjec zostala wyczyszczona.');
       return;
     }
 
@@ -2326,24 +2435,22 @@
     var stopBtn = document.createElement('button');
     stopBtn.id = 'gc-stop-queue-btn';
     stopBtn.type = 'button';
-    stopBtn.textContent = 'Zatrzymaj kolejkę';
+    stopBtn.textContent = 'Stop queue';
     stopBtn.style.position = 'fixed';
     stopBtn.style.bottom = '16px';
     stopBtn.style.right = '16px';
     stopBtn.style.zIndex = '999999';
     stopBtn.style.padding = '10px 16px';
-    stopBtn.style.background = '#B91C1C';
+    stopBtn.style.background = '#b91c1c';
     stopBtn.style.color = '#fff';
-    stopBtn.style.border = '1px solid #991B1B';
-    stopBtn.style.borderRadius = '8px';
+    stopBtn.style.border = '1px solid #991b1b';
+    stopBtn.style.borderRadius = '6px';
     stopBtn.style.cursor = 'pointer';
-    stopBtn.style.fontFamily = 'system-ui, -apple-system, sans-serif';
-    stopBtn.style.fontSize = '13px';
     stopBtn.style.fontWeight = '600';
-    stopBtn.style.boxShadow = '0 4px 14px rgba(0,0,0,0.24)';
+    stopBtn.style.boxShadow = '0 4px 12px rgba(0,0,0,0.25)';
 
     stopBtn.addEventListener('click', function () {
-      var summary = buildQueueSummaryMessage('Kolejka zatrzymana ręcznie.', { includePending: true });
+      var summary = buildQueueSummaryMessage('Kolejka zatrzymana recznie.', { includePending: true });
       stopQueue('Stopped manually');
       alert(summary);
     });
@@ -2351,7 +2458,7 @@
     document.body.appendChild(stopBtn);
   }
 
-  // Ręczny przycisk wgrywania zdjęć na pojedynczej stronie /compose, gdy kolejka NIE jest aktywna
+  // Reczny przycisk wgrywania zdjec na pojedynczej stronie /compose, gdy kolejka NIE jest aktywna
   async function mountManualComposePhotoButton() {
     if (GM_getValue(ACTIVE_KEY, false)) return;
     if (location.pathname.indexOf('/compose') === -1) return;
@@ -2366,8 +2473,8 @@
     var btn = document.createElement('button');
     btn.id = 'gc-manual-photo-upload-btn';
     btn.type = 'button';
-    btn.textContent = '📷 Wgraj zdjęcia dla ' + gcCode + ' (' + photos.length + ')';
-    btn.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:99999;padding:10px 14px;background:#94632D;color:#fff;border:1px solid #7A5022;border-radius:8px;font-family:system-ui,-apple-system,sans-serif;font-size:13px;font-weight:600;cursor:pointer;box-shadow:0 6px 20px rgba(24,24,27,0.22);';
+    btn.textContent = '📷 Wgraj zdjecia dla ' + gcCode + ' (' + photos.length + ')';
+    btn.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:99999;padding:10px 14px;background:#3D6B59;color:#fff;border:1px solid #2f5546;border-radius:8px;font-family:system-ui,sans-serif;font-size:13px;font-weight:600;cursor:pointer;box-shadow:0 6px 20px rgba(15,23,42,0.22);';
 
     btn.addEventListener('click', async function () {
       btn.disabled = true;
@@ -2378,14 +2485,14 @@
       if (res.error) {
         btn.textContent = '⚠ ' + res.error;
       } else {
-        btn.textContent = '✓ Wgrano ' + res.uploaded + '/' + res.total + ' zdjęć (' + gcCode + ')';
+        btn.textContent = '✓ Wgrano ' + res.uploaded + '/' + res.total + ' zdjec (' + gcCode + ')';
       }
     });
 
     document.body.appendChild(btn);
   }
 
-  // --- SEKCJA 3: AUTO-UPLOAD PLIKU .TXT I SYNCHRONIZACJA FAVÓW NA /account/drafts ---
+  // --- SEKCJA 3: AUTO-UPLOAD PLIKU .TXT I SYNCHRONIZACJA FAVOW NA /account/drafts ---
 
   async function syncFavsFromManifestIfNeeded(manifest) {
     if (!manifest || !manifest.bundleId) return;
@@ -2417,14 +2524,14 @@
   function formatUploadResultMessage(res, manifest) {
     var favCount = Array.isArray(manifest.favoriteCodes) ? manifest.favoriteCodes.length : 0;
     var photoCount = manifest.totalPhotos || 0;
-    var suffix = ' (' + favCount + ' FP · ' + photoCount + ' zdjęć w pamięci)';
+    var suffix = ' (' + favCount + ' Favow · ' + photoCount + ' zdjec w pamieci)';
     if (res.alertText) {
       return 'Geocaching.com: "' + res.alertText + '"' + suffix;
     }
     if (res.addedDrafts > 0) {
-      return 'Wgrano ' + res.fileName + ' (+' + res.addedDrafts + ' draftów na liście)' + suffix;
+      return 'Wgrano ' + res.fileName + ' (+' + res.addedDrafts + ' draftow na liscie)' + suffix;
     }
-    return 'Przekazano plik ' + res.fileName + ' (' + res.draftCount + ' wpisów)' + suffix + ' - sprawdź powiadomienie strony.';
+    return 'Przekazano plik ' + res.fileName + ' (' + res.draftCount + ' wpisow)' + suffix + ' - sprawdz powiadomienie strony.';
   }
 
   function createBridgeBannerElement(manifest) {
@@ -2433,7 +2540,7 @@
 
     var info = document.createElement('div');
     var titleEl = document.createElement('strong');
-    titleEl.textContent = 'Jeżykk · Paczka gotowa';
+    titleEl.textContent = 'Jezykk · Paczka gotowa';
     titleEl.style.display = 'block';
 
     var detailEl = document.createElement('span');
@@ -2444,7 +2551,7 @@
     var photoCount = manifest.totalPhotos || 0;
     detailEl.textContent = bridgeBannerStatusText || (
       (manifest.fileName || 'geocache_visits.txt') +
-      ' · ' + manifest.draftCount + ' draftów · ' + favCount + ' FP · ' + photoCount + ' zdjęć'
+      ' · ' + manifest.draftCount + ' draftow · ' + favCount + ' Favow · ' + photoCount + ' zdjec'
     );
 
     info.appendChild(titleEl);
@@ -2464,7 +2571,7 @@
         if (res.ok) {
           setBridgeBannerStatus(formatUploadResultMessage(res, manifest));
         } else {
-          setBridgeBannerStatus(res.reason || 'Nie udało się wgrać pliku.');
+          setBridgeBannerStatus(res.reason || 'Nie udalo sie wgrac pliku.');
         }
       } finally {
         injectBtn.disabled = false;
@@ -2474,7 +2581,7 @@
     var clearBtn = document.createElement('button');
     clearBtn.type = 'button';
     clearBtn.className = 'gc-bridge-clear-btn';
-    clearBtn.textContent = 'Wyczyść paczkę';
+    clearBtn.textContent = 'Wyczysc paczke';
     clearBtn.addEventListener('click', async function () {
       bridgeBannerDismissed = true;
       await clearBridgeBundle();
@@ -2570,7 +2677,7 @@
     if (alreadyInjected) {
       setBridgeBannerStatus(
         (manifest.fileName || 'geocache_visits.txt') +
-        ' już przesłany (' + manifest.draftCount + ' draftów · ' + favCount + ' FP · ' + photoCount + ' zdjęć) - gotowe do "Publikuj kolejkę".'
+        ' juz przeslany (' + manifest.draftCount + ' draftow · ' + favCount + ' Favow · ' + photoCount + ' zdjec) - gotowe do "Post all in queue".'
       );
       ensureBridgeBannerMounted();
       return;
@@ -2578,21 +2685,21 @@
 
     setBridgeBannerStatus(
       (manifest.fileName || 'geocache_visits.txt') +
-      ' · ' + manifest.draftCount + ' draftów · ' + favCount + ' FP · ' + photoCount + ' zdjęć - oczekiwanie na załadowanie strony draftów…'
+      ' · ' + manifest.draftCount + ' draftow · ' + favCount + ' Favow · ' + photoCount + ' zdjec - oczekiwanie na zaladowanie strony draftow…'
     );
     ensureBridgeBannerMounted();
 
-    // Czekamy aż Backbone wyrenderuje #draftsHub z ukrytym input#fileUpload.csv-upload
+    // Czekamy az Backbone wyrenderuje #draftsHub z ukrytym input#fileUpload.csv-upload
     var input = await waitForVisitsFileInput(12000);
     if (!input) {
       setBridgeBannerStatus(
-        'Nie wykryto pola #fileUpload na stronie - kliknij "Wgraj plik .txt ponownie", gdy lista draftów się załaduje.'
+        'Nie wykryto pola #fileUpload na stronie - kliknij "Wgraj plik .txt ponownie", gdy lista draftow sie zaladuje.'
       );
       ensureBridgeBannerMounted();
       return;
     }
 
-    // Krótka pauza na zakończenie podpinania listenerów Backbone po renderze
+    // Krotka pauza na zakonczenie podpinania listenerow Backbone po renderze
     await sleep(350);
     setBridgeBannerStatus('Automatyczne wgrywanie ' + (manifest.fileName || 'geocache_visits.txt') + ' do Geocaching.com…');
     ensureBridgeBannerMounted();
@@ -2601,39 +2708,17 @@
     if (res.ok) {
       setBridgeBannerStatus(formatUploadResultMessage(res, manifest));
     } else {
-      setBridgeBannerStatus(res.reason || 'Nie udało się automatycznie wgrać pliku.');
+      setBridgeBannerStatus(res.reason || 'Nie udalo sie automatycznie wgrac pliku.');
     }
     ensureBridgeBannerMounted();
   }
 
-  // --- SEKCJA 4: PASEK PRZYCISKÓW NA /account/drafts (ODPORNY NA RE-RENDER) ---
-
-  function createGreenHeartIcon() {
-    var ns = 'http://www.w3.org/2000/svg';
-    var svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('width', '14');
-    svg.setAttribute('height', '14');
-    svg.setAttribute('aria-hidden', 'true');
-    svg.style.display = 'block';
-    svg.style.flexShrink = '0';
-    var path = document.createElementNS(ns, 'path');
-    path.setAttribute(
-      'd',
-      'M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z'
-    );
-    path.setAttribute('fill', '#15803D');
-    svg.appendChild(path);
-    return svg;
-  }
+  // --- SEKCJA 4: PASEK PRZYCISKOW NA /account/drafts (ODPORNY NA RE-RENDER) ---
 
   function updateFavButtonAppearance(btn) {
     if (!btn) return;
     var count = getFavList().length;
-    btn.textContent = '';
-    btn.appendChild(createGreenHeartIcon());
-    btn.appendChild(document.createTextNode('(' + count + ')'));
-    btn.setAttribute('aria-label', 'Punkty ulubione (FP): ' + count);
+    btn.textContent = '♥ Favy (' + count + ')';
     if (count > 0) {
       btn.classList.add('has-favs');
     } else {
@@ -2644,13 +2729,13 @@
   function updatePhotosButtonAppearance(btn) {
     if (!btn) return;
     var summary = getQueuedPhotosSummary();
-    btn.textContent = 'Zdjęcia (' + summary.totalPhotos + ')';
+    btn.textContent = '📷 Zdjecia (' + summary.totalPhotos + ')';
     if (summary.totalPhotos > 0) {
       btn.classList.add('has-photos');
-      btn.title = 'Zdjęcia z Jeżykk dla: ' + summary.cacheCodes.join(', ');
+      btn.title = 'Zdjecia z Jezykk dla: ' + summary.cacheCodes.join(', ');
     } else {
       btn.classList.remove('has-photos');
-      btn.title = 'Brak oczekujących zdjęć z Jeżykk';
+      btn.title = 'Brak oczekujacych zdjec z Jezykk';
     }
   }
 
@@ -2668,8 +2753,8 @@
     var canDelete = Boolean(nativeBtn && !nativeBtn.disabled);
     btn.disabled = !canDelete;
     btn.title = canDelete
-      ? 'Usuń wszystkie drafty za pomocą wbudowanego okna potwierdzenia Geocaching.com'
-      : 'Brak draftów do usunięcia';
+      ? 'Usun wszystkie drafty za pomoca wbudowanego okna potwierdzenia Geocaching.com'
+      : 'Brak draftow do usuniecia';
   }
 
   function createToolbarElement() {
@@ -2689,15 +2774,15 @@
     favBtn.id = 'gc-favs-config-btn';
     favBtn.type = 'button';
     favBtn.className = 'gc-auto-btn gc-auto-btn-fav';
-    favBtn.title = 'Lista kodów GC do przyznania punktów ulubionych (synchronizowana automatycznie z Jeżykk lub wklejana ręcznie)';
+    favBtn.title = 'Lista kodow GC do przyznania punktow ulubionych (synchronizowana automatycznie z Jezykk lub wklejana recznie)';
     updateFavButtonAppearance(favBtn);
 
     favBtn.addEventListener('click', function () {
       if (isToolbarBusy) return;
       var current = getFavList().join(', ');
       var input = prompt(
-        'Kody GC do przyznania punktu ulubionego (FP) - synchronizowane automatycznie z Jeżykk lub wpisane ręcznie.\n' +
-        'Pozostaw puste, aby wyczyścić listę:',
+        'Kody GC do przyznania punktu ulubionego (Fav) - synchronizowane automatycznie z Jezykk lub wpisane recznie.\n' +
+        'Pozostaw puste, aby wyczyscic liste:',
         current
       );
       if (input === null) return;
@@ -2708,12 +2793,12 @@
       updateFavButtonAppearance(favBtn);
       alert(
         parsed.length > 0
-          ? 'Zapisano ' + parsed.length + ' kodów GC do przyznania FP:\n' + parsed.join(', ')
-          : 'Wyczyszczono listę FP.'
+          ? 'Zapisano ' + parsed.length + ' kodow GC do przyznania Fava:\n' + parsed.join(', ')
+          : 'Wyczyszczono liste Favow.'
       );
     });
 
-    // 2. Zdjęcia z Jeżykk
+    // 3. Zdjecia z Jezykk
     var photosBtn = document.createElement('button');
     photosBtn.id = 'gc-photos-status-btn';
     photosBtn.type = 'button';
@@ -2725,16 +2810,16 @@
       var summary = getQueuedPhotosSummary();
       if (summary.totalPhotos === 0) {
         alert(
-          'Brak oczekujących zdjęć w pamięci mostka.\n\n' +
-          'Aby je przekazać, przypisz zdjęcia do draftów w aplikacji Jeżykk (' + getTargetStudioHostLabel() + ') i kliknij "Wyślij na Geocaching.com" w oknie Eksport.'
+          'Brak oczekujacych zdjec w pamieci mostka.\n\n' +
+          'Aby je przekazac, przypisz zdjecia do draftow w Jezykk (draft.geopyra.pl) i kliknij "Wyslij wszystko na Geocaching.com" w oknie Eksport.'
         );
         return;
       }
       var shouldClear = confirm(
-        'Oczekujące zdjęcia z Jeżykk: ' + summary.totalPhotos + ' (dla ' + summary.cacheCodes.length + ' keszy):\n' +
+        'Oczekujace zdjecia z Jezykk: ' + summary.totalPhotos + ' (dla ' + summary.cacheCodes.length + ' keszy):\n' +
         summary.cacheCodes.join(', ') + '\n\n' +
-        'Zdjęcia zostaną wgrane automatycznie podczas "Publikuj kolejkę" (lub ręcznie na stronie konkretnego draftu).\n\n' +
-        'Kliknij OK, aby WYCZYŚCIĆ kolejkę zdjęć, lub Anuluj, aby ją zachować.'
+        'Zdjecia zostana wgrane automatycznie podczas "Post all in queue" (lub recznie na stronie konkretnego draftu).\n\n' +
+        'Kliknij OK, aby WYCZYSCIC kolejke zdjec, lub Anuluj, aby ja zachowac.'
       );
       if (shouldClear) {
         await clearBridgeBundle();
@@ -2742,13 +2827,13 @@
       }
     });
 
-    // 3. Publikuj kolejkę
+    // 4. Post all in queue
     var postBtn = document.createElement('button');
     postBtn.id = 'gc-post-queue-btn';
     postBtn.type = 'button';
     postBtn.className = 'gc-auto-btn gc-auto-btn-primary';
-    postBtn.textContent = 'Publikuj kolejkę';
-    postBtn.title = 'Przewiń listę i opublikuj wszystkie drafty po kolei (razem ze zdjęciami i FP)';
+    postBtn.textContent = '▶ Post all in queue';
+    postBtn.title = 'Przewin liste i wyslij wszystkie drafty po kolei (razem ze zdjeciami i Favami)';
 
     postBtn.addEventListener('click', async function () {
       if (isToolbarBusy) return;
@@ -2762,7 +2847,7 @@
         });
 
         if (!urls.length) {
-          alert('Nie znaleziono żadnych draftów do wysłania.');
+          alert('Nie znaleziono zadnych draftow do wyslania.');
           return;
         }
 
@@ -2774,17 +2859,17 @@
         var photoSummary = getQueuedPhotosSummary();
         var matchedPhotoGcs = photoSummary.cacheCodes.filter(function (gc) { return urlGcs.has(gc); });
 
-        var confirmMsg = 'Załadowano ' + urls.length + ' draftów.';
+        var confirmMsg = 'Zaladowano ' + urls.length + ' draftow.';
         if (favs.length > 0) {
-          confirmMsg += '\nPunkty ulubione (FP) dopasowane do kolejki: ' + matchedFavs.length + ' / ' + favs.length + '.';
+          confirmMsg += '\nPunkty ulubione (Fav) dopasowane do kolejki: ' + matchedFavs.length + ' / ' + favs.length + '.';
           if (missingFavs.length > 0) {
-            confirmMsg += '\nUwaga - brak na liście draftów: ' + missingFavs.join(', ');
+            confirmMsg += '\nUwaga - brak na liscie draftow: ' + missingFavs.join(', ');
           }
         }
         if (photoSummary.totalPhotos > 0) {
-          confirmMsg += '\nZdjęcia z Jeżykk dopasowane do kolejki: ' + matchedPhotoGcs.length + ' / ' + photoSummary.cacheCodes.length + ' keszy (' + photoSummary.totalPhotos + ' zdjęć łącznie).';
+          confirmMsg += '\nZdjecia z Jezykk dopasowane do kolejki: ' + matchedPhotoGcs.length + ' / ' + photoSummary.cacheCodes.length + ' keszy (' + photoSummary.totalPhotos + ' zdjec lacznie).';
         }
-        confirmMsg += '\n\nRozpocząć automatyczne publikowanie po kolei?';
+        confirmMsg += '\n\nRozpoczac automatyczne wysylanie po kolei?';
 
         if (!confirm(confirmMsg)) {
           return;
@@ -2804,13 +2889,13 @@
       }
     });
 
-    // 4. Przekaż drafty do Jeżykk i zawsze przełącz / otwórz aktywną kartę aplikacji
+    // 4. Przekaz drafty do Jezykk (scroll + eksport w formacie geocache_visits.txt)
     var sendToStudioBtn = document.createElement('button');
     sendToStudioBtn.id = 'gc-send-to-studio-btn';
     sendToStudioBtn.type = 'button';
     sendToStudioBtn.className = 'gc-auto-btn gc-auto-btn-studio';
-    sendToStudioBtn.textContent = 'Edytuj w Jeżykk';
-    sendToStudioBtn.title = 'Przewiń wszystkie drafty ze strony i przekaż je do masowej obróbki w Jeżykk';
+    sendToStudioBtn.textContent = '↗ Edytuj w Jeżykk';
+    sendToStudioBtn.title = 'Przewin wszystkie drafty ze strony i przekaz je do masowej obrobki w Jezykk';
 
     sendToStudioBtn.addEventListener('click', async function () {
       if (isToolbarBusy) return;
@@ -2823,11 +2908,11 @@
           sendToStudioBtn.textContent = 'Przewijanie (' + step + ') - ' + count + '…';
         });
 
-        sendToStudioBtn.textContent = 'Zbieranie draftów…';
+        sendToStudioBtn.textContent = 'Zbieranie draftow…';
         var bundle = await collectAllDraftsForStudio();
 
         if (!bundle.records.length || !bundle.visitsText) {
-          alert('Nie znaleziono żadnych draftów na stronie do przekazania do Jeżykk.');
+          alert('Nie znaleziono zadnych draftow na stronie do przekazania do Jezykk.');
           return;
         }
 
@@ -2850,45 +2935,35 @@
           // ignore sync fallback error
         }
 
-        var targetUrl = getTargetStudioUrl();
-        var targetHost = getTargetStudioHostLabel();
-        sendToStudioBtn.textContent = 'Otwieranie ' + targetHost + ' (' + bundle.records.length + ')…';
-
-        // 1) Jeśli mamy już uchwyt do karty Jeżykk otwartej z tej strony - natychmiast ją aktywuj
-        if (studioWindowRef && !studioWindowRef.closed) {
-          try {
-            studioWindowRef.focus();
-            sendToStudioBtn.textContent = '✓ Przekazano (' + bundle.records.length + ') - aktywowano ' + targetHost;
-            await sleep(1400);
-            return;
-          } catch (e) {
-            studioWindowRef = null;
+        // Sprawdz przez chwile, czy juz otwarta karta Jezykk odebrala paczke na zywo
+        sendToStudioBtn.textContent = 'Przekazywanie (' + bundle.records.length + ')…';
+        var claimedByOpenTab = false;
+        for (var waitStep = 0; waitStep < 6; waitStep++) {
+          await sleep(150);
+          var checkRaw = await gmGetAsync(INCOMING_DRAFTS_KEY, '');
+          var checkParsed = safeParse(checkRaw);
+          if (!checkParsed || checkParsed.transferId !== transferPayload.transferId) {
+            claimedByOpenTab = true;
+            break;
           }
         }
 
-        // 2) Otwórz lub aktywuj nazwaną kartę Jeżykk, a w razie blokady popupów użyj GM_openInTab
-        var openedWin = null;
-        try {
-          openedWin = window.open(targetUrl, STUDIO_WINDOW_NAME);
-        } catch (e) {
-          openedWin = null;
+        if (claimedByOpenTab) {
+          sendToStudioBtn.textContent = '✓ Przekazano (' + bundle.records.length + ') - wroc na draft.geopyra.pl';
+          await sleep(2800);
+          return;
         }
 
-        if (openedWin && !openedWin.closed) {
-          studioWindowRef = openedWin;
-          try {
-            openedWin.focus();
-          } catch (e) {
-            // ignore focus restriction
-          }
-        } else if (typeof GM_openInTab === 'function') {
-          GM_openInTab(targetUrl, { active: true, insert: true, setParent: true });
+        sendToStudioBtn.textContent = 'Otwieranie draft.geopyra.pl (' + bundle.records.length + ')…';
+
+        if (typeof GM_openInTab === 'function') {
+          GM_openInTab(STUDIO_URL, { active: true, insert: true, setParent: true });
         } else {
-          window.open(targetUrl, '_blank', 'noopener');
+          window.open(STUDIO_URL, '_blank', 'noopener');
         }
       } catch (err) {
-        console.error('[GC Drafts Auto] Błąd przekazywania draftów do Jeżykk:', err);
-        alert('Nie udało się przekazać draftów do Jeżykk: ' + (err && err.message ? err.message : String(err)));
+        console.error('[GC Drafts Auto] Blad przekazywania draftow do Jezykk:', err);
+        alert('Nie udalo sie przekazac draftow do Jezykk: ' + (err && err.message ? err.message : String(err)));
       } finally {
         isToolbarBusy = false;
         setToolbarDisabled(false);
@@ -2896,7 +2971,7 @@
       }
     });
 
-    // 5. Usuń wszystkie drafty (odsunięte na prawą stronę górnego paska)
+    // 5. Usun wszystkie drafty (wbudowana funkcja Geocaching.com)
     var deleteAllBtn = document.createElement('button');
     deleteAllBtn.id = 'gc-delete-all-drafts-btn';
     deleteAllBtn.type = 'button';
@@ -2909,7 +2984,7 @@
       var nativeDeleteAll = findNativeDeleteAllButton();
       if (!nativeDeleteAll || nativeDeleteAll.disabled) {
         updateDeleteAllButtonState(deleteAllBtn);
-        alert('Brak draftów do usunięcia.');
+        alert('Brak draftow do usuniecia.');
         return;
       }
       nativeDeleteAll.click();
