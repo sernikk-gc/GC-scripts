@@ -4,7 +4,6 @@
 // @version      3.3.0
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       sernikk (+Jeżykk)
-// @match        https://ais-dev-uxl3m75qxi5nxprzrawf7x-1040443276108.europe-west2.run.app/*
 // @match        https://draft.geopyra.pl/*
 // @match        https://www.geocaching.com/account/drafts*
 // @match        https://www.geocaching.com/live/geocache/*/draft/*/compose*
@@ -28,8 +27,8 @@
   var SCRIPT_VERSION = '3.3.0';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
-  var DEFAULT_STUDIO_ORIGIN = 'https://ais-dev-uxl3m75qxi5nxprzrawf7x-1040443276108.europe-west2.run.app';
-  var STUDIO_HOSTS = ["ais-dev-uxl3m75qxi5nxprzrawf7x-1040443276108.europe-west2.run.app","draft.geopyra.pl"];
+  var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
+  var STUDIO_HOSTS = ["draft.geopyra.pl"];
   var LAST_STUDIO_ORIGIN_KEY = 'jezykk_last_studio_origin_v1';
   var STUDIO_WINDOW_NAME = 'jezykk_draft_manager';
 
