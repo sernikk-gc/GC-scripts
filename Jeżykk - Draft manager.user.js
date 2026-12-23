@@ -3,7 +3,8 @@
 // @namespace    https://github.com/sernikk-gc/gcscripts
 // @version      3.5.0
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
-// @author       sernikk (+Jeżykk)
+// @author       Jeżykk
+// @icon         https://www.google.com/s2/favicons?sz=64&domain=draft.geopyra.pl
 // @updateURL    https://github.com/sernikk-gc/GC-scripts/raw/refs/heads/main/Je%C5%BCykk%20-%20Draft%20manager.user.js
 // @downloadURL  https://github.com/sernikk-gc/GC-scripts/raw/refs/heads/main/Je%C5%BCykk%20-%20Draft%20manager.user.js
 // @match        https://draft.geopyra.pl/*
