@@ -1,9 +1,9 @@
 // ==UserScript==
-// @name         GC Drafts - Auto Scroll, Post & GeoDraft Bridge
+// @name         GC Drafts - Auto Scroll, Post & Jezykk Bridge
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.1.3
-// @description  Dodaje autoscroll listy draftow, kolejke logowania, automatyczne Favy, upload zdjec oraz bezposredni mostek z GeoDraft Studio (draft.geopyra.pl).
-// @author       sernikk (+GeoDraft Studio)
+// @version      3.2.0
+// @description  Dodaje autoscroll listy draftow, kolejke logowania, automatyczne Favy, upload zdjec oraz bezposredni mostek z Jezykk (draft.geopyra.pl).
+// @author       sernikk (+Jezykk)
 // @match        https://draft.geopyra.pl/*
 // @match        https://www.geocaching.com/account/drafts*
 // @match        https://www.geocaching.com/live/geocache/*/draft/*/compose*
@@ -27,7 +27,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.1.3';
+  var SCRIPT_VERSION = '3.2.0';
 
   // Klucze kolejki i Favow (kompatybilne z GC-scripts v2.x)
   var QUEUE_KEY = 'gc_auto_post_queue_v1';
@@ -208,13 +208,13 @@
 
       var title = document.createElement('div');
       title.style.cssText = 'font-weight:700;font-size:13px;color:#14532d;margin-bottom:4px;';
-      title.textContent = 'GeoDraft Bridge - odebrano ' + (payload.draftCount || 0) + ' draftow z Geocaching.com';
+      title.textContent = 'Jezykk Bridge - odebrano ' + (payload.draftCount || 0) + ' draftow z Geocaching.com';
 
       var desc = document.createElement('div');
       desc.style.cssText = 'color:#475569;margin-bottom:10px;';
       desc.textContent = hasFileInput
         ? 'Ta wersja strony nie ma jeszcze automatycznego odbioru mostka. Kliknij ponizej, aby wczytac drafty od razu:'
-        : 'Wpisz haslo dostepu, a nastepnie kliknij "Wczytaj teraz" lub pobierz plik .txt:';
+        : 'Odswiez karte Jezykk, a nastepnie kliknij "Wczytaj teraz" lub pobierz plik .txt:';
 
       var actions = document.createElement('div');
       actions.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;';
@@ -222,13 +222,13 @@
       var loadBtn = document.createElement('button');
       loadBtn.type = 'button';
       loadBtn.textContent = 'Wczytaj teraz (' + (payload.draftCount || 0) + ')';
-      loadBtn.style.cssText = 'height:32px;padding:0 12px;border-radius:7px;border:none;background:#3D6B59;color:#fff;font-weight:600;font-size:12px;cursor:pointer;';
+      loadBtn.style.cssText = 'height:32px;padding:0 12px;border-radius:7px;border:none;background:#94632D;color:#fff;font-weight:600;font-size:12px;cursor:pointer;';
       loadBtn.addEventListener('click', async function () {
         var ok = injectIncomingIntoLegacyStudio(payload);
         if (ok) {
           await clearPendingIncoming(payload.transferId);
         } else {
-          alert('Najpierw wpisz haslo dostepu w GeoDraft Studio, a potem kliknij "Wczytaj teraz".');
+          alert('Odswiez karte Jezykk (draft.geopyra.pl), a potem kliknij "Wczytaj teraz".');
         }
       });
 
@@ -964,7 +964,7 @@
   async function injectVisitsFile() {
     var manifest = await loadManifestAsync();
     if (!manifest || !manifest.visitsText) {
-      return { ok: false, reason: 'Brak oczekujacej paczki z GeoDraft Studio.' };
+      return { ok: false, reason: 'Brak oczekujacej paczki z Jezykk.' };
     }
     var input = await waitForVisitsFileInput(5000);
     if (!input) {
@@ -2540,7 +2540,7 @@
 
     var info = document.createElement('div');
     var titleEl = document.createElement('strong');
-    titleEl.textContent = 'GeoDraft Studio · Paczka gotowa';
+    titleEl.textContent = 'Jezykk · Paczka gotowa';
     titleEl.style.display = 'block';
 
     var detailEl = document.createElement('span');
@@ -2732,10 +2732,10 @@
     btn.textContent = '📷 Zdjecia (' + summary.totalPhotos + ')';
     if (summary.totalPhotos > 0) {
       btn.classList.add('has-photos');
-      btn.title = 'Zdjecia z GeoDraft Studio dla: ' + summary.cacheCodes.join(', ');
+      btn.title = 'Zdjecia z Jezykk dla: ' + summary.cacheCodes.join(', ');
     } else {
       btn.classList.remove('has-photos');
-      btn.title = 'Brak oczekujacych zdjec z GeoDraft Studio';
+      btn.title = 'Brak oczekujacych zdjec z Jezykk';
     }
   }
 
@@ -2774,14 +2774,14 @@
     favBtn.id = 'gc-favs-config-btn';
     favBtn.type = 'button';
     favBtn.className = 'gc-auto-btn gc-auto-btn-fav';
-    favBtn.title = 'Lista kodow GC do przyznania punktow ulubionych (synchronizowana automatycznie z GeoDraft Studio lub wklejana recznie)';
+    favBtn.title = 'Lista kodow GC do przyznania punktow ulubionych (synchronizowana automatycznie z Jezykk lub wklejana recznie)';
     updateFavButtonAppearance(favBtn);
 
     favBtn.addEventListener('click', function () {
       if (isToolbarBusy) return;
       var current = getFavList().join(', ');
       var input = prompt(
-        'Kody GC do przyznania punktu ulubionego (Fav) - synchronizowane automatycznie z GeoDraft Studio lub wpisane recznie.\n' +
+        'Kody GC do przyznania punktu ulubionego (Fav) - synchronizowane automatycznie z Jezykk lub wpisane recznie.\n' +
         'Pozostaw puste, aby wyczyscic liste:',
         current
       );
@@ -2798,7 +2798,7 @@
       );
     });
 
-    // 3. Zdjecia z GeoDraft Studio
+    // 3. Zdjecia z Jezykk
     var photosBtn = document.createElement('button');
     photosBtn.id = 'gc-photos-status-btn';
     photosBtn.type = 'button';
@@ -2811,12 +2811,12 @@
       if (summary.totalPhotos === 0) {
         alert(
           'Brak oczekujacych zdjec w pamieci mostka.\n\n' +
-          'Aby je przekazac, przypisz zdjecia do draftow w GeoDraft Studio (draft.geopyra.pl) i kliknij "Wyslij wszystko na Geocaching.com" w oknie Eksport.'
+          'Aby je przekazac, przypisz zdjecia do draftow w Jezykk (draft.geopyra.pl) i kliknij "Wyslij wszystko na Geocaching.com" w oknie Eksport.'
         );
         return;
       }
       var shouldClear = confirm(
-        'Oczekujace zdjecia z GeoDraft Studio: ' + summary.totalPhotos + ' (dla ' + summary.cacheCodes.length + ' keszy):\n' +
+        'Oczekujace zdjecia z Jezykk: ' + summary.totalPhotos + ' (dla ' + summary.cacheCodes.length + ' keszy):\n' +
         summary.cacheCodes.join(', ') + '\n\n' +
         'Zdjecia zostana wgrane automatycznie podczas "Post all in queue" (lub recznie na stronie konkretnego draftu).\n\n' +
         'Kliknij OK, aby WYCZYSCIC kolejke zdjec, lub Anuluj, aby ja zachowac.'
@@ -2867,7 +2867,7 @@
           }
         }
         if (photoSummary.totalPhotos > 0) {
-          confirmMsg += '\nZdjecia z GeoDraft Studio dopasowane do kolejki: ' + matchedPhotoGcs.length + ' / ' + photoSummary.cacheCodes.length + ' keszy (' + photoSummary.totalPhotos + ' zdjec lacznie).';
+          confirmMsg += '\nZdjecia z Jezykk dopasowane do kolejki: ' + matchedPhotoGcs.length + ' / ' + photoSummary.cacheCodes.length + ' keszy (' + photoSummary.totalPhotos + ' zdjec lacznie).';
         }
         confirmMsg += '\n\nRozpoczac automatyczne wysylanie po kolei?';
 
@@ -2889,13 +2889,13 @@
       }
     });
 
-    // 4. Przekaz drafty do GeoDraft Studio (scroll + eksport w formacie geocache_visits.txt)
+    // 4. Przekaz drafty do Jezykk (scroll + eksport w formacie geocache_visits.txt)
     var sendToStudioBtn = document.createElement('button');
     sendToStudioBtn.id = 'gc-send-to-studio-btn';
     sendToStudioBtn.type = 'button';
     sendToStudioBtn.className = 'gc-auto-btn gc-auto-btn-studio';
-    sendToStudioBtn.textContent = '↗ Edytuj w GeoDraft Studio';
-    sendToStudioBtn.title = 'Przewin wszystkie drafty ze strony i przekaz je do masowej obrobki w GeoDraft Studio';
+    sendToStudioBtn.textContent = '↗ Edytuj w Jeżykk';
+    sendToStudioBtn.title = 'Przewin wszystkie drafty ze strony i przekaz je do masowej obrobki w Jezykk';
 
     sendToStudioBtn.addEventListener('click', async function () {
       if (isToolbarBusy) return;
@@ -2912,7 +2912,7 @@
         var bundle = await collectAllDraftsForStudio();
 
         if (!bundle.records.length || !bundle.visitsText) {
-          alert('Nie znaleziono zadnych draftow na stronie do przekazania do GeoDraft Studio.');
+          alert('Nie znaleziono zadnych draftow na stronie do przekazania do Jezykk.');
           return;
         }
 
@@ -2935,7 +2935,7 @@
           // ignore sync fallback error
         }
 
-        // Sprawdz przez chwile, czy juz otwarta i odblokowana karta GeoDraft Studio odebrala paczke na zywo
+        // Sprawdz przez chwile, czy juz otwarta karta Jezykk odebrala paczke na zywo
         sendToStudioBtn.textContent = 'Przekazywanie (' + bundle.records.length + ')…';
         var claimedByOpenTab = false;
         for (var waitStep = 0; waitStep < 6; waitStep++) {
@@ -2962,8 +2962,8 @@
           window.open(STUDIO_URL, '_blank', 'noopener');
         }
       } catch (err) {
-        console.error('[GC Drafts Auto] Blad przekazywania draftow do GeoDraft Studio:', err);
-        alert('Nie udalo sie przekazac draftow do GeoDraft Studio: ' + (err && err.message ? err.message : String(err)));
+        console.error('[GC Drafts Auto] Blad przekazywania draftow do Jezykk:', err);
+        alert('Nie udalo sie przekazac draftow do Jezykk: ' + (err && err.message ? err.message : String(err)));
       } finally {
         isToolbarBusy = false;
         setToolbarDisabled(false);
