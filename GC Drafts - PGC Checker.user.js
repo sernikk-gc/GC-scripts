@@ -2,7 +2,7 @@
 // @name         GC Drafts - Auto Scroll, Post & Jezykk Bridge
 // @namespace    https://github.com/sernikk-gc/gcscripts
 // @version      3.3.0
-// @description  Autoscroll listy draftów, kolejka publikacji, automatyczne Favy, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
+// @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       sernikk (+Jeżykk)
 // @match        https://ais-dev-uxl3m75qxi5nxprzrawf7x-1040443276108.europe-west2.run.app/*
 // @match        https://draft.geopyra.pl/*
@@ -1087,7 +1087,7 @@
     if (!favBtn) {
       recordFavFailure(
         gcCode,
-        'Brak przycisku Favorite Point (np. inny typ logu, wlasny kesz lub Fav juz przyznany)'
+        'Brak przycisku Favorite Point (np. inny typ logu, własny kesz lub FP już przyznany)'
       );
       return;
     }
@@ -1135,15 +1135,15 @@
 
     if (favs.length > 0 || awarded.length > 0 || favFailed.length > 0) {
       lines.push('');
-      lines.push('--- Podsumowanie Favow ---');
-      lines.push('Przyznano Fav: ' + awarded.length);
+      lines.push('--- Podsumowanie FP ---');
+      lines.push('Przyznano FP: ' + awarded.length);
 
       if (favFailed.length > 0) {
-        lines.push('Nie udalo sie przyznac Fav (' + favFailed.length + '):');
+        lines.push('Nie udało się przyznać FP (' + favFailed.length + '):');
         favFailed.forEach(function (item) {
           lines.push('• ' + item.gc + ' - ' + item.reason);
         });
-        console.warn('[GC Drafts Auto] Lista nieudanych Favow:', favFailed);
+        console.warn('[GC Drafts Auto] Lista nieudanych FP:', favFailed);
       }
 
       if (opts.includePending && remainingQueue.length > 0 && favs.length > 0) {
@@ -1155,7 +1155,7 @@
           }
         });
         if (pendingFavs.length > 0) {
-          lines.push('Nieprzetworzone Favy w zatrzymanej kolejce (' + pendingFavs.length + '): ' + pendingFavs.join(', '));
+          lines.push('Nieprzetworzone FP w zatrzymanej kolejce (' + pendingFavs.length + '): ' + pendingFavs.join(', '));
         }
       }
     }
@@ -1269,13 +1269,13 @@
       '  border-color: #B9AF9D !important;',
       '}',
       '.gc-auto-bar .gc-auto-btn-fav.has-favs {',
-      '  background: #F0F9FF !important;',
-      '  border-color: #7DD3FC !important;',
-      '  color: #0369A1 !important;',
+      '  background: #F0FDF4 !important;',
+      '  border-color: #86EFAC !important;',
+      '  color: #166534 !important;',
       '}',
       '.gc-auto-bar .gc-auto-btn-fav.has-favs:hover:not(:disabled) {',
-      '  background: #E0F2FE !important;',
-      '  border-color: #38BDF8 !important;',
+      '  background: #DCFCE7 !important;',
+      '  border-color: #4ADE80 !important;',
       '}',
 
       '.gc-auto-bar .gc-auto-btn-photos {',
@@ -2260,7 +2260,7 @@
     if (remaining.length > 0) {
       location.assign(remaining[0]);
     } else {
-      await finishQueueAndCleanup('Wszystkie drafty z kolejki zostaly wyslane. Lista Favow i zdjec zostala wyczyszczona.');
+      await finishQueueAndCleanup('Wszystkie drafty z kolejki zostały wysłane. Lista FP i zdjęć została wyczyszczona.');
     }
   }
 
@@ -2272,7 +2272,7 @@
 
     var queue = GM_getValue(QUEUE_KEY, []);
     if (!queue.length) {
-      await finishQueueAndCleanup('Kolejka draftow zakonczona. Lista Favow i zdjec zostala wyczyszczona.');
+      await finishQueueAndCleanup('Kolejka draftów zakończona. Lista FP i zdjęć została wyczyszczona.');
       return;
     }
 
@@ -2327,7 +2327,7 @@
     var stopBtn = document.createElement('button');
     stopBtn.id = 'gc-stop-queue-btn';
     stopBtn.type = 'button';
-    stopBtn.textContent = '■ Zatrzymaj kolejkę';
+    stopBtn.textContent = 'Zatrzymaj kolejkę';
     stopBtn.style.position = 'fixed';
     stopBtn.style.bottom = '16px';
     stopBtn.style.right = '16px';
@@ -2418,7 +2418,7 @@
   function formatUploadResultMessage(res, manifest) {
     var favCount = Array.isArray(manifest.favoriteCodes) ? manifest.favoriteCodes.length : 0;
     var photoCount = manifest.totalPhotos || 0;
-    var suffix = ' (' + favCount + ' Favów · ' + photoCount + ' zdjęć w pamięci)';
+    var suffix = ' (' + favCount + ' FP · ' + photoCount + ' zdjęć w pamięci)';
     if (res.alertText) {
       return 'Geocaching.com: "' + res.alertText + '"' + suffix;
     }
@@ -2445,7 +2445,7 @@
     var photoCount = manifest.totalPhotos || 0;
     detailEl.textContent = bridgeBannerStatusText || (
       (manifest.fileName || 'geocache_visits.txt') +
-      ' · ' + manifest.draftCount + ' draftów · ' + favCount + ' Favów · ' + photoCount + ' zdjęć'
+      ' · ' + manifest.draftCount + ' draftów · ' + favCount + ' FP · ' + photoCount + ' zdjęć'
     );
 
     info.appendChild(titleEl);
@@ -2571,7 +2571,7 @@
     if (alreadyInjected) {
       setBridgeBannerStatus(
         (manifest.fileName || 'geocache_visits.txt') +
-        ' już przesłany (' + manifest.draftCount + ' draftów · ' + favCount + ' Favów · ' + photoCount + ' zdjęć) - gotowe do "Publikuj kolejkę".'
+        ' już przesłany (' + manifest.draftCount + ' draftów · ' + favCount + ' FP · ' + photoCount + ' zdjęć) - gotowe do "Publikuj kolejkę".'
       );
       ensureBridgeBannerMounted();
       return;
@@ -2579,7 +2579,7 @@
 
     setBridgeBannerStatus(
       (manifest.fileName || 'geocache_visits.txt') +
-      ' · ' + manifest.draftCount + ' draftów · ' + favCount + ' Favów · ' + photoCount + ' zdjęć - oczekiwanie na załadowanie strony draftów…'
+      ' · ' + manifest.draftCount + ' draftów · ' + favCount + ' FP · ' + photoCount + ' zdjęć - oczekiwanie na załadowanie strony draftów…'
     );
     ensureBridgeBannerMounted();
 
@@ -2609,10 +2609,32 @@
 
   // --- SEKCJA 4: PASEK PRZYCISKÓW NA /account/drafts (ODPORNY NA RE-RENDER) ---
 
+  function createGreenHeartIcon() {
+    var ns = 'http://www.w3.org/2000/svg';
+    var svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '14');
+    svg.setAttribute('height', '14');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.style.display = 'block';
+    svg.style.flexShrink = '0';
+    var path = document.createElementNS(ns, 'path');
+    path.setAttribute(
+      'd',
+      'M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z'
+    );
+    path.setAttribute('fill', '#15803D');
+    svg.appendChild(path);
+    return svg;
+  }
+
   function updateFavButtonAppearance(btn) {
     if (!btn) return;
     var count = getFavList().length;
-    btn.textContent = '♥ Favy (' + count + ')';
+    btn.textContent = '';
+    btn.appendChild(createGreenHeartIcon());
+    btn.appendChild(document.createTextNode('(' + count + ')'));
+    btn.setAttribute('aria-label', 'Punkty ulubione (FP): ' + count);
     if (count > 0) {
       btn.classList.add('has-favs');
     } else {
@@ -2623,7 +2645,7 @@
   function updatePhotosButtonAppearance(btn) {
     if (!btn) return;
     var summary = getQueuedPhotosSummary();
-    btn.textContent = '📷 Zdjęcia (' + summary.totalPhotos + ')';
+    btn.textContent = 'Zdjęcia (' + summary.totalPhotos + ')';
     if (summary.totalPhotos > 0) {
       btn.classList.add('has-photos');
       btn.title = 'Zdjęcia z Jeżykk dla: ' + summary.cacheCodes.join(', ');
@@ -2675,7 +2697,7 @@
       if (isToolbarBusy) return;
       var current = getFavList().join(', ');
       var input = prompt(
-        'Kody GC do przyznania punktu ulubionego (Fav) - synchronizowane automatycznie z Jeżykk lub wpisane ręcznie.\n' +
+        'Kody GC do przyznania punktu ulubionego (FP) - synchronizowane automatycznie z Jeżykk lub wpisane ręcznie.\n' +
         'Pozostaw puste, aby wyczyścić listę:',
         current
       );
@@ -2687,8 +2709,8 @@
       updateFavButtonAppearance(favBtn);
       alert(
         parsed.length > 0
-          ? 'Zapisano ' + parsed.length + ' kodów GC do przyznania Fava:\n' + parsed.join(', ')
-          : 'Wyczyszczono listę Favów.'
+          ? 'Zapisano ' + parsed.length + ' kodów GC do przyznania FP:\n' + parsed.join(', ')
+          : 'Wyczyszczono listę FP.'
       );
     });
 
@@ -2726,8 +2748,8 @@
     postBtn.id = 'gc-post-queue-btn';
     postBtn.type = 'button';
     postBtn.className = 'gc-auto-btn gc-auto-btn-primary';
-    postBtn.textContent = '▶ Publikuj kolejkę';
-    postBtn.title = 'Przewiń listę i opublikuj wszystkie drafty po kolei (razem ze zdjęciami i Favami)';
+    postBtn.textContent = 'Publikuj kolejkę';
+    postBtn.title = 'Przewiń listę i opublikuj wszystkie drafty po kolei (razem ze zdjęciami i FP)';
 
     postBtn.addEventListener('click', async function () {
       if (isToolbarBusy) return;
@@ -2755,7 +2777,7 @@
 
         var confirmMsg = 'Załadowano ' + urls.length + ' draftów.';
         if (favs.length > 0) {
-          confirmMsg += '\nPunkty ulubione (Fav) dopasowane do kolejki: ' + matchedFavs.length + ' / ' + favs.length + '.';
+          confirmMsg += '\nPunkty ulubione (FP) dopasowane do kolejki: ' + matchedFavs.length + ' / ' + favs.length + '.';
           if (missingFavs.length > 0) {
             confirmMsg += '\nUwaga - brak na liście draftów: ' + missingFavs.join(', ');
           }
@@ -2788,7 +2810,7 @@
     sendToStudioBtn.id = 'gc-send-to-studio-btn';
     sendToStudioBtn.type = 'button';
     sendToStudioBtn.className = 'gc-auto-btn gc-auto-btn-studio';
-    sendToStudioBtn.textContent = '↗ Edytuj w Jeżykk';
+    sendToStudioBtn.textContent = 'Edytuj w Jeżykk';
     sendToStudioBtn.title = 'Przewiń wszystkie drafty ze strony i przekaż je do masowej obróbki w Jeżykk';
 
     sendToStudioBtn.addEventListener('click', async function () {
