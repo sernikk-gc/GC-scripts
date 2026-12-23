@@ -1,14 +1,17 @@
 // ==UserScript==
 // @name         Jeżykk - Draft manager
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.4.0
+// @version      3.4.1
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       sernikk (+Jeżykk)
 // @updateURL    https://github.com/sernikk-gc/GC-scripts/raw/refs/heads/main/Je%C5%BCykk%20-%20Draft%20manager.user.js
 // @downloadURL  https://github.com/sernikk-gc/GC-scripts/raw/refs/heads/main/Je%C5%BCykk%20-%20Draft%20manager.user.js
 // @match        https://draft.geopyra.pl/*
 // @match        https://www.geocaching.com/account/drafts*
-// @match        https://www.geocaching.com/live/geocache/*/draft/*/compose*
+// @match        https://www.geocaching.com/live/geocache/*
+// @match        https://www.geocaching.com/geocache/*
+// @match        https://www.geocaching.com/live/log/*
+// @match        https://www.geocaching.com/seek/log.aspx*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
@@ -31,7 +34,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.4.0';
+  var SCRIPT_VERSION = '3.4.1';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
   var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
@@ -43,6 +46,8 @@
   var QUEUE_KEY = 'gc_auto_post_queue_v1';
   var FAILED_KEY = 'gc_auto_post_failed_v1';
   var ACTIVE_KEY = 'gc_auto_post_active_v1';
+  var ACTIVE_STEP_URL_KEY = 'gc_auto_post_active_step_url_v1';
+  var LAST_ADVANCE_AT_KEY = 'gc_auto_post_last_advance_at_v1';
 
   var FAVS_KEY = 'gc_auto_post_favs_v1';
   var FAV_AWARDED_KEY = 'gc_auto_post_fav_awarded_v1';
@@ -894,8 +899,13 @@
     return [];
   }
 
+  function isComposePage() {
+    return location.pathname.toLowerCase().indexOf('/compose') !== -1;
+  }
+
   function isDraftsPage() {
-    return location.pathname.toLowerCase().indexOf('/account/drafts') === 0;
+    var p = location.pathname.toLowerCase();
+    return p.indexOf('/account/drafts') === 0 && p.indexOf('/compose') === -1;
   }
 
   // --- POMOCNIKI PACZKI GEODRAFT STUDIO & ZDJEC ---
@@ -1622,6 +1632,8 @@
 
   function stopQueue(reason) {
     GM_setValue(ACTIVE_KEY, false);
+    GM_setValue(ACTIVE_STEP_URL_KEY, '');
+    GM_setValue(LAST_ADVANCE_AT_KEY, 0);
     var floating = document.getElementById('gc-stop-queue-btn');
     if (floating) floating.remove();
     if (reason) console.warn('[GC Drafts Auto] Stopped:', reason);
@@ -2670,19 +2682,85 @@
   }
 
   function hasPostedBannerNow() {
-    var bodyText = document.body ? document.body.innerText : '';
-    return bodyText.indexOf('Your log has been posted') !== -1;
+    var bodyText = document.body ? (document.body.innerText || '') : '';
+    return (
+      bodyText.indexOf('Your log has been posted') !== -1 ||
+      bodyText.indexOf('Twój log został opublikowany') !== -1 ||
+      bodyText.indexOf('Log został opublikowany') !== -1 ||
+      bodyText.indexOf('Twój wpis został opublikowany') !== -1
+    );
   }
 
-  function waitForPostOutcome(successSelectors, errorSelectors, timeoutMs) {
+  function isElementVisible(el) {
+    if (!el || !el.isConnected) return false;
+    try {
+      var rect = el.getBoundingClientRect();
+      return rect.width > 0 || rect.height > 0;
+    } catch (e) {
+      return Boolean(el.offsetParent);
+    }
+  }
+
+  function collectAlertTexts(selectors) {
+    var set = new Set();
+    if (!selectors) return set;
+    for (var i = 0; i < selectors.length; i++) {
+      var nodes = document.querySelectorAll(selectors[i]);
+      for (var j = 0; j < nodes.length; j++) {
+        var txt = (nodes[j].textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt) set.add(txt);
+      }
+    }
+    return set;
+  }
+
+  function findRealErrorBanner(errorSelectors, preExistingTexts) {
+    if (!errorSelectors) return null;
+    for (var i = 0; i < errorSelectors.length; i++) {
+      var sel = errorSelectors[i];
+      var nodes = document.querySelectorAll(sel);
+      for (var j = 0; j < nodes.length; j++) {
+        var el = nodes[j];
+        if (!isElementVisible(el)) continue;
+        var txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!txt) continue;
+        if (preExistingTexts && preExistingTexts.has(txt)) continue;
+        var lower = txt.toLowerCase();
+        // Ignoruj komunikaty sukcesu, ktore rowniez moga miec role="alert"
+        if (
+          lower.indexOf('posted') !== -1 ||
+          lower.indexOf('opublikowan') !== -1 ||
+          lower.indexOf('success') !== -1 ||
+          lower.indexOf('sukces') !== -1
+        ) {
+          continue;
+        }
+        var dataType = (el.getAttribute('data-type') || '').toLowerCase();
+        var cls = (el.className || '').toString().toLowerCase();
+        if (
+          dataType === 'error' ||
+          cls.indexOf('error') !== -1 ||
+          cls.indexOf('danger') !== -1 ||
+          /error|failed|unable|try again|required|too many|limit|invalid|błąd|blad|nie udało|nie udalo|spróbuj ponownie|sprobuj ponownie|wymagan/i.test(txt)
+        ) {
+          return { element: el, text: txt };
+        }
+      }
+    }
+    return null;
+  }
+
+  function waitForPostOutcome(successSelectors, errorSelectors, timeoutMs, preExistingAlerts) {
     return new Promise(function (resolve, reject) {
       var settled = false;
+      var startPathname = location.pathname;
 
       function finish(fn, value) {
         if (settled) return;
         settled = true;
         obs.disconnect();
         clearTimeout(timer);
+        clearInterval(pollTimer);
         fn(value);
       }
 
@@ -2691,16 +2769,17 @@
           finish(resolve, 'posted-banner');
           return true;
         }
-        if (location.pathname.indexOf('/compose') === -1 && location.pathname.indexOf('/geocache/') !== -1) {
-          finish(resolve, 'redirected-to-cache');
+        if (!isComposePage() && location.pathname !== startPathname) {
+          finish(resolve, 'redirected-away-from-compose');
           return true;
         }
         if (successSelectors && queryFirst(successSelectors)) {
           finish(resolve, 'success-toast');
           return true;
         }
-        if (errorSelectors && queryFirst(errorSelectors)) {
-          finish(reject, new Error('Error banner appeared after POST'));
+        var realErr = findRealErrorBanner(errorSelectors, preExistingAlerts);
+        if (realErr) {
+          finish(reject, new Error('Error banner appeared after POST: ' + realErr.text.slice(0, 140)));
           return true;
         }
         return false;
@@ -2709,7 +2788,13 @@
       if (checkNow()) return;
 
       var obs = new MutationObserver(checkNow);
-      obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+      obs.observe(document.body || document.documentElement, {
+        childList: true,
+        subtree: true,
+        characterData: true
+      });
+
+      var pollTimer = setInterval(checkNow, 250);
 
       var timer = setTimeout(function () {
         if (checkNow()) return;
@@ -2782,11 +2867,11 @@
     return getDraftUrlsFromList();
   }
 
-  async function submitWithRetry(postButtonSelectors, successSelectors, errorSelectors, maxRetries) {
+  async function submitWithRetry(postButtonSelectors, successSelectors, errorSelectors, maxRetries, currentQueueUrl) {
     var lastError = null;
 
     for (var attempt = 1; attempt <= maxRetries; attempt++) {
-      if (hasPostedBannerNow()) {
+      if (hasPostedBannerNow() || !isComposePage()) {
         console.log('[GC Drafts Auto] Log already posted.');
         return;
       }
@@ -2794,25 +2879,31 @@
       console.log('[GC Drafts Auto] Waiting for Post button (attempt ' + attempt + '/' + maxRetries + ')...');
       var btn = await waitForStableEnabledButton(postButtonSelectors, TIMING.buttonTimeoutMs, 600);
 
-      var staleError = errorSelectors ? queryFirst(errorSelectors) : null;
-      if (staleError) {
-        staleError.remove();
-        await randomSleep([200, 450]);
-      }
+      var preExistingAlerts = collectAlertTexts(errorSelectors);
 
       await randomSleep(TIMING.beforeClick);
+      if (!GM_getValue(ACTIVE_KEY, false)) return;
+      if (currentQueueUrl) {
+        GM_setValue(ACTIVE_STEP_URL_KEY, currentQueueUrl);
+      }
       console.log('[GC Drafts Auto] Clicking Post...');
       btn.click();
 
       try {
-        await waitForPostOutcome(successSelectors, errorSelectors, TIMING.outcomeTimeoutMs);
+        await waitForPostOutcome(
+          successSelectors,
+          errorSelectors,
+          TIMING.outcomeTimeoutMs,
+          preExistingAlerts
+        );
         console.log('[GC Drafts Auto] Log posted.');
         return;
       } catch (err) {
-        if (hasPostedBannerNow()) {
+        if (hasPostedBannerNow() || !isComposePage()) {
           console.log('[GC Drafts Auto] Log posted (detected after timeout check).');
           return;
         }
+        GM_setValue(ACTIVE_STEP_URL_KEY, '');
         lastError = err;
         console.warn('[GC Drafts Auto] Attempt ' + attempt + '/' + maxRetries + ' failed:', err.message);
 
@@ -2826,11 +2917,18 @@
     throw lastError || new Error('POST failed after retries');
   }
 
-  async function advanceQueueToNext() {
-    var remaining = GM_getValue(QUEUE_KEY, []).slice(1);
-    GM_setValue(QUEUE_KEY, remaining);
+  async function advanceQueueToNext(expectedUrl) {
+    var currentQueue = GM_getValue(QUEUE_KEY, []);
+    var remaining = currentQueue;
+    if (currentQueue.length > 0 && (!expectedUrl || currentQueue[0] === expectedUrl)) {
+      remaining = currentQueue.slice(1);
+      GM_setValue(QUEUE_KEY, remaining);
+    }
+    GM_setValue(ACTIVE_STEP_URL_KEY, '');
+    GM_setValue(LAST_ADVANCE_AT_KEY, Date.now());
 
     if (remaining.length > 0) {
+      console.log('[GC Drafts Auto] Navigating to next draft (' + remaining.length + ' left):', remaining[0]);
       location.assign(remaining[0]);
     } else {
       await finishQueueAndCleanup('Wszystkie drafty z kolejki zostały wysłane. Lista FP i zdjęć została wyczyszczona.');
@@ -2851,34 +2949,58 @@
 
     await waitForWindowLoad();
 
-    if (location.pathname.indexOf('/compose') === -1) {
+    // Jesli strona po publikacji przekierowala poza /compose (np. /live/geocache/GC.../log/..., /geocache/GC... lub /account/drafts)
+    if (!isComposePage()) {
+      var activeStepUrl = GM_getValue(ACTIVE_STEP_URL_KEY, '');
+      console.log('[GC Drafts Auto] Landed on post-submit page:', location.pathname, 'activeStepUrl:', activeStepUrl || '(already advanced)');
       await randomSleep(TIMING.afterSuccess);
-      await advanceQueueToNext();
+      if (!GM_getValue(ACTIVE_KEY, false)) return;
+
+      if (activeStepUrl && queue[0] === activeStepUrl) {
+        await advanceQueueToNext(activeStepUrl);
+      } else {
+        // Kolejka zostala juz przesunieta wczesniej (np. wyscig przekierowania GC z location.assign)
+        var latestQueue = GM_getValue(QUEUE_KEY, []);
+        GM_setValue(ACTIVE_STEP_URL_KEY, '');
+        if (latestQueue.length > 0) {
+          GM_setValue(LAST_ADVANCE_AT_KEY, Date.now());
+          location.assign(latestQueue[0]);
+        } else {
+          await finishQueueAndCleanup('Wszystkie drafty z kolejki zostały wysłane. Lista FP i zdjęć została wyczyszczona.');
+        }
+      }
       return;
     }
 
     try {
+      var currentQueueUrl = queue[0];
+
       console.log('[GC Drafts Auto] Page loaded, waiting before processing...');
       await randomSleep(TIMING.afterPageLoad);
+      if (!GM_getValue(ACTIVE_KEY, false)) return;
 
       var gcCode = getCurrentComposeGcCode();
 
-      // Krok 1: Wgraj zdjecia z paczki GeoDraft Studio i poczekaj na zakonczenie uploadu
+      // Krok 1: Wgraj zdjecia z paczki Jezykk i poczekaj na zakonczenie uploadu
       await tryUploadQueuedPhotos(gcCode);
+      if (!GM_getValue(ACTIVE_KEY, false)) return;
 
       // Krok 2: Przyznaj punkt ulubiony (Fav)
       await tryAwardFavoritePoint(gcCode);
+      if (!GM_getValue(ACTIVE_KEY, false)) return;
 
       // Krok 3: Wyslij log
       await submitWithRetry(
         SELECTORS.postButton,
         SELECTORS.successToast,
         SELECTORS.errorBanner,
-        MAX_RETRIES
+        MAX_RETRIES,
+        currentQueueUrl
       );
 
       await randomSleep(TIMING.afterSuccess);
-      await advanceQueueToNext();
+      if (!GM_getValue(ACTIVE_KEY, false)) return;
+      await advanceQueueToNext(currentQueueUrl);
     } catch (err) {
       var failed = GM_getValue(FAILED_KEY, []);
       failed.push({ url: location.href, error: err.message, at: new Date().toISOString() });
@@ -3368,6 +3490,8 @@
         GM_setValue(FAV_FAILED_KEY, []);
         GM_setValue(PHOTO_UPLOADED_KEY, []);
         GM_setValue(PHOTO_FAILED_KEY, []);
+        GM_setValue(ACTIVE_STEP_URL_KEY, '');
+        GM_setValue(LAST_ADVANCE_AT_KEY, Date.now());
         GM_setValue(QUEUE_KEY, urls);
         GM_setValue(ACTIVE_KEY, true);
         location.assign(urls[0]);
@@ -3568,7 +3692,7 @@
   }
 
   function checkDraftsEmptiedCleanup() {
-    if (!isDraftsPage()) return;
+    if (!isDraftsPage() || GM_getValue(ACTIVE_KEY, false)) return;
     var itemsCount = queryAllFirst(SELECTORS.draftItem).length;
     if (itemsCount > 0) {
       hadDraftItemsOnPage = true;
@@ -3683,9 +3807,19 @@
 
   injectStopFloatingButtonIfActive();
 
-  if (GM_getValue(ACTIVE_KEY, false) && location.pathname.indexOf('/account/drafts') !== 0) {
-    processQueueStep();
-  } else if (location.pathname.indexOf('/compose') !== -1) {
+  var isQueueActiveNow = Boolean(GM_getValue(ACTIVE_KEY, false));
+  if (isQueueActiveNow) {
+    if (!isDraftsPage()) {
+      processQueueStep();
+    } else {
+      // Jesli Geocaching.com przekierowal z powrotem na /account/drafts po wyslaniu logu, kontynuuj kolejke
+      var pendingStepUrl = GM_getValue(ACTIVE_STEP_URL_KEY, '');
+      var lastAdvanceAt = Number(GM_getValue(LAST_ADVANCE_AT_KEY, 0)) || 0;
+      if (pendingStepUrl || (lastAdvanceAt > 0 && Date.now() - lastAdvanceAt < 15000)) {
+        processQueueStep();
+      }
+    }
+  } else if (isComposePage()) {
     mountManualComposePhotoButton();
   }
 })();
