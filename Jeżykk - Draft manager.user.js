@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jeżykk - Draft manager
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.3.1
+// @version      3.4.0
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       sernikk (+Jeżykk)
 // @updateURL    https://github.com/sernikk-gc/GC-scripts/raw/refs/heads/main/Je%C5%BCykk%20-%20Draft%20manager.user.js
@@ -19,14 +19,19 @@
 // @grant        GM.listValues
 // @grant        GM_openInTab
 // @grant        GM_addValueChangeListener
+// @grant        GM_xmlhttpRequest
+// @grant        GM.xmlHttpRequest
 // @grant        unsafeWindow
+// @connect      www.geocaching.com
+// @connect      geocaching.com
+// @connect      coord.info
 // @run-at       document-idle
 // ==/UserScript==
 
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.3.1';
+  var SCRIPT_VERSION = '3.4.0';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
   var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
@@ -183,7 +188,14 @@
         new CustomEvent(EVT_READY, {
           detail: JSON.stringify({
             version: SCRIPT_VERSION,
-            capabilities: ['drafts-upload', 'favorites', 'photos', 'auto-post-queue', 'gc-to-studio']
+            capabilities: [
+              'drafts-upload',
+              'favorites',
+              'photos',
+              'auto-post-queue',
+              'gc-to-studio',
+              'cache-info'
+            ]
           })
         })
       );
@@ -248,11 +260,418 @@
       }
     }
 
+    var STUDIO_WPT_TYPE_MAP = {
+      '2': 'Traditional Cache',
+      '3': 'Multi-cache',
+      '4': 'Virtual Cache',
+      '5': 'Letterbox Hybrid',
+      '6': 'Event Cache',
+      '8': 'Unknown Cache',
+      '9': 'Project APE Cache',
+      '11': 'Webcam Cache',
+      '12': 'Locationless Cache',
+      '13': 'Cache In Trash Out Event',
+      '137': 'EarthCache',
+      '453': 'Mega-Event Cache',
+      '1304': 'GPS Adventures Exhibit',
+      '1858': 'Wherigo Cache',
+      '3653': 'Community Celebration Event',
+      '3773': 'Geocaching HQ',
+      '3774': 'Geocaching HQ Celebration',
+      '4738': 'Geocaching HQ Block Party',
+      '7005': 'Giga-Event Cache'
+    };
+
+    var STUDIO_CONTAINER_MAP = {
+      micro: 'Micro',
+      small: 'Small',
+      regular: 'Regular',
+      large: 'Large',
+      other: 'Other',
+      'not chosen': 'Not chosen',
+      not_chosen: 'Not chosen',
+      virtual: 'Virtual',
+      unknown: 'Unknown'
+    };
+
+    function decodeHtmlText(input) {
+      return String(input || '')
+        .replace(/&#(\d+);/g, function (_m, dec) {
+          var cp = Number(dec);
+          return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+        })
+        .replace(/&#x([0-9a-f]+);/gi, function (_m, hex) {
+          var cp = parseInt(hex, 16);
+          return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+        })
+        .replace(/&amp;/gi, '&')
+        .replace(/&quot;/gi, '"')
+        .replace(/&apos;|&#39;/gi, "'")
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+
+    function stripHtmlToPlain(input) {
+      return decodeHtmlText(String(input || '').replace(/<[^>]+>/g, ' '));
+    }
+
+    function parseRatingHalf(raw) {
+      if (!raw) return undefined;
+      var n = Number(String(raw).replace(',', '.'));
+      if (!isFinite(n) || n < 1 || n > 5) return undefined;
+      return Math.round(n * 2) / 2;
+    }
+
+    function normalizeContainerName(raw) {
+      var cleaned = String(raw || '').replace(/\s+/g, ' ').trim();
+      if (!cleaned) return undefined;
+      return STUDIO_CONTAINER_MAP[cleaned.toLowerCase()] || cleaned;
+    }
+
+    function humanizeGcSlug(urlStr, code) {
+      try {
+        var parsed = new URL(urlStr);
+        var parts = parsed.pathname.split('/').filter(Boolean);
+        var segment = parts.length ? parts[parts.length - 1] : '';
+        var prefix = code.toLowerCase() + '_';
+        if (segment.toLowerCase().indexOf(prefix) !== 0) return '';
+        var rawSlug = decodeURIComponent(segment.slice(prefix.length));
+        var spaced = rawSlug.replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!spaced) return '';
+        return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+      } catch (e) {
+        return '';
+      }
+    }
+
+    function gmRequestAsync(opts) {
+      return new Promise(function (resolve, reject) {
+        var reqFn =
+          typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function'
+            ? GM.xmlHttpRequest
+            : typeof GM_xmlhttpRequest === 'function'
+            ? GM_xmlhttpRequest
+            : null;
+        if (!reqFn) {
+          reject(new Error('Menedżer skryptów nie udostępnia funkcji GM_xmlhttpRequest.'));
+          return;
+        }
+        try {
+          reqFn({
+            method: opts.method || 'GET',
+            url: opts.url,
+            anonymous: Boolean(opts.anonymous),
+            timeout: opts.timeout || 12000,
+            headers: opts.headers || {},
+            onload: function (res) {
+              resolve(res);
+            },
+            onerror: function () {
+              reject(new Error('Błąd połączenia sieciowego z geocaching.com.'));
+            },
+            ontimeout: function () {
+              reject(new Error('Przekroczono czas oczekiwania na odpowiedź geocaching.com.'));
+            }
+          });
+        } catch (err) {
+          reject(err);
+        }
+      });
+    }
+
+    function parseGcPageHtml(html, finalUrl, code) {
+      var headEndIdx = html.search(/<\/head>/i);
+      var headHtml = headEndIdx !== -1 ? html.slice(0, headEndIdx + 7) : html.slice(0, 32768);
+
+      var name = '';
+      var cacheType = undefined;
+      var difficulty = undefined;
+      var terrain = undefined;
+      var container = undefined;
+      var owner = undefined;
+      var location = undefined;
+      var descriptionSnippet = undefined;
+      var favoritePoints = undefined;
+
+      // 1) Nazwa z nagłówka og:title lub z DOM zalogowanej strony (ctl00_ContentBody_CacheName)
+      var ogTitleMatch =
+        headHtml.match(/<meta\s+[^>]*property=(["'])og:title\1[^>]*content=(["'])([\s\S]*?)\2/i) ||
+        headHtml.match(/<meta\s+[^>]*content=(["'])([\s\S]*?)\1[^>]*property=(["'])og:title\3/i);
+      if (ogTitleMatch) {
+        var rawOg = ogTitleMatch[3] !== undefined ? ogTitleMatch[3] : ogTitleMatch[2];
+        name = decodeHtmlText(rawOg).replace(/^GC[A-Z0-9]{1,8}\s+/i, '').trim();
+      }
+      var domNameMatch = html.match(/id=(["'])ctl00_ContentBody_CacheName\1[^>]*>([\s\S]*?)<\/span>/i);
+      if (domNameMatch && domNameMatch[2]) {
+        var domName = stripHtmlToPlain(domNameMatch[2]);
+        if (domName) name = domName;
+      }
+
+      var isGenericName =
+        !name ||
+        name.toLowerCase() === 'geocaching' ||
+        name.toLowerCase() === 'dnf' ||
+        name.toLowerCase().indexOf('log in') !== -1 ||
+        name.toLowerCase().indexOf('sign in') !== -1;
+      if (isGenericName) name = '';
+
+      // 2) Typ skrzynki
+      var wptMatch =
+        headHtml.match(/WptTypes\/(?:sm\/)?(\d+)\.(?:gif|png|svg)/i) ||
+        html.match(/cache-types[^#"'<>]*#icon-(\d+)/i) ||
+        html.match(/WptTypes\/(?:sm\/)?(\d+)\.(?:gif|png|svg)/i);
+      if (wptMatch && STUDIO_WPT_TYPE_MAP[wptMatch[1]]) {
+        cacheType = STUDIO_WPT_TYPE_MAP[wptMatch[1]];
+      }
+
+      // 3) Metadane z <meta name="description">
+      var metaTagRe = /<meta\b[^>]*>/gi;
+      var tagMatch;
+      while ((tagMatch = metaTagRe.exec(headHtml)) !== null) {
+        var tag = tagMatch[0];
+        if (!/(?:name|property)\s*=\s*(["'])(?:og:)?description\1/i.test(tag)) continue;
+        var contentMatch = tag.match(/\bcontent\s*=\s*(["'])([\s\S]*?)\1/i);
+        if (!contentMatch || !contentMatch[2]) continue;
+        var desc = decodeHtmlText(contentMatch[2]);
+
+        if (!owner) {
+          var ownerMatch =
+            desc.match(/\bwas created by\s+(.+?)\s+on\s+\d{1,2}\/\d{1,2}\/\d{4}\b/i) ||
+            desc.match(/\bwas created by\s+(.+?)\s+on\s+[^.\n]+\./i);
+          if (ownerMatch && ownerMatch[1] && ownerMatch[1].trim()) {
+            owner = ownerMatch[1].trim();
+          }
+        }
+        if (!container) {
+          var containerMatch = desc.match(/\bIt['’]s\s+an?\s+([A-Za-z][A-Za-z\s-]{1,24}?)\s+size\s+geocache\b/i);
+          if (containerMatch && containerMatch[1]) {
+            container = normalizeContainerName(containerMatch[1]);
+          }
+        }
+        if (difficulty === undefined || terrain === undefined) {
+          var dtMatch = desc.match(/\bdifficulty\s+of\s+(\d(?:[.,]\d)?)\s*,\s*terrain\s+of\s+(\d(?:[.,]\d)?)\b/i);
+          if (dtMatch) {
+            if (difficulty === undefined) difficulty = parseRatingHalf(dtMatch[1]);
+            if (terrain === undefined) terrain = parseRatingHalf(dtMatch[2]);
+          }
+        }
+        var locMatch = desc.match(/\bIt['’]s\s+located\s+in\s+([^.\r\n]+)\./i);
+        if (locMatch) {
+          if (!location && locMatch[1] && locMatch[1].trim()) {
+            location = locMatch[1].trim();
+          }
+          if (!descriptionSnippet && typeof locMatch.index === 'number') {
+            var afterLoc = desc.slice(locMatch.index + locMatch[0].length).replace(/\s+/g, ' ').trim();
+            if (afterLoc) {
+              descriptionSnippet = afterLoc.length > 260 ? afterLoc.slice(0, 257).trim() + '…' : afterLoc;
+            }
+          }
+        }
+      }
+
+      // 4) Fallbacki z pełnej strony (przydatne szczególnie w trybie z sesją użytkownika)
+      if (difficulty === undefined) {
+        var domDiffMatch = html.match(/ctl00_ContentBody_uxLegendScale[\s\S]{0,250}?alt=(["'])(\d(?:[.,]\d)?)\s+out\s+of\s+5\1/i);
+        if (domDiffMatch) difficulty = parseRatingHalf(domDiffMatch[2]);
+      }
+      if (terrain === undefined) {
+        var domTerrMatch = html.match(/ctl00_ContentBody_Localize12[\s\S]{0,250}?alt=(["'])(\d(?:[.,]\d)?)\s+out\s+of\s+5\1/i);
+        if (domTerrMatch) terrain = parseRatingHalf(domTerrMatch[2]);
+      }
+      if (!container) {
+        var domSizeMatch =
+          html.match(/images\/icons\/container\/([a-z_]+)\.(?:gif|png|svg)/i) ||
+          html.match(/ctl00_ContentBody_size[\s\S]{0,250}?alt=(["'])Size:\s*([^"']+)\1/i);
+        if (domSizeMatch) {
+          container = normalizeContainerName(domSizeMatch[2] || domSizeMatch[1]);
+        }
+      }
+      if (!owner) {
+        var domOwnerMatch = html.match(/id=(["'])ctl00_ContentBody_mcd1\1[\s\S]{0,400}?<a[^>]*>([\s\S]*?)<\/a>/i);
+        if (domOwnerMatch && domOwnerMatch[2]) {
+          var parsedOwner = stripHtmlToPlain(domOwnerMatch[2]);
+          if (parsedOwner) owner = parsedOwner;
+        }
+      }
+      if (!location) {
+        var domLocMatch = html.match(/id=(["'])ctl00_ContentBody_Location\1[^>]*>([\s\S]*?)<\/span>/i);
+        if (domLocMatch && domLocMatch[2]) {
+          var parsedLoc = stripHtmlToPlain(domLocMatch[2]).replace(/^In\s+/i, '').trim();
+          if (parsedLoc) location = parsedLoc;
+        }
+      }
+      if (!descriptionSnippet) {
+        var domDescMatch =
+          html.match(/id=(["'])ctl00_ContentBody_ShortDescription\1[^>]*>([\s\S]*?)<\/span>/i) ||
+          html.match(/id=(["'])ctl00_ContentBody_LongDescription\1[^>]*>([\s\S]*?)<\/span>/i);
+        if (domDescMatch && domDescMatch[2]) {
+          var parsedDesc = stripHtmlToPlain(domDescMatch[2]);
+          if (parsedDesc) {
+            descriptionSnippet = parsedDesc.length > 260 ? parsedDesc.slice(0, 257).trim() + '…' : parsedDesc;
+          }
+        }
+      }
+
+      // 5) Liczba punktów ulubionych (FP)
+      var favMatch =
+        html.match(/<span[^>]*class=(["'])[^"']*\bfavorite-value\b[^"']*\1[^>]*>\s*([\d\s,.]+)\s*<\/span>/i) ||
+        html.match(/"favoritePoints"\s*:\s*(\d+)/i);
+      if (favMatch) {
+        var rawFavDigits = String(favMatch[2] !== undefined ? favMatch[2] : favMatch[1]).replace(/[^\d]/g, '');
+        if (rawFavDigits) {
+          var parsedFav = parseInt(rawFavDigits, 10);
+          if (isFinite(parsedFav) && parsedFav >= 0 && parsedFav <= 1000000) {
+            favoritePoints = parsedFav;
+          }
+        }
+      }
+
+      var hasRichMeta =
+        difficulty !== undefined ||
+        terrain !== undefined ||
+        Boolean(container) ||
+        Boolean(owner) ||
+        Boolean(location) ||
+        Boolean(descriptionSnippet) ||
+        favoritePoints !== undefined;
+
+      if (name) {
+        return {
+          code: code,
+          name: name,
+          cacheType: cacheType,
+          difficulty: difficulty,
+          terrain: terrain,
+          container: container,
+          owner: owner,
+          location: location,
+          descriptionSnippet: descriptionSnippet,
+          favoritePoints: favoritePoints,
+          source: hasRichMeta ? 'gc-head' : 'gc-slug',
+          status: 'ok'
+        };
+      }
+
+      var slugName = humanizeGcSlug(finalUrl || '', code);
+      if (slugName) {
+        return {
+          code: code,
+          name: slugName,
+          cacheType: cacheType,
+          favoritePoints: favoritePoints,
+          source: 'gc-slug',
+          status: 'ok'
+        };
+      }
+
+      return { code: code, status: 'not-found' };
+    }
+
+    async function fetchSingleCacheInfo(code, useSession) {
+      var normalized = String(code || '').trim().toUpperCase();
+      if (!/^GC[A-Z0-9]{1,8}$/.test(normalized)) {
+        return { code: normalized, status: 'error', message: 'Nieprawidłowy kod GC.' };
+      }
+
+      var url = 'https://www.geocaching.com/geocache/' + encodeURIComponent(normalized);
+      var res = await gmRequestAsync({
+        method: 'GET',
+        url: url,
+        anonymous: !useSession,
+        timeout: 12000,
+        headers: {
+          Accept: 'text/html,application/xhtml+xml'
+        }
+      });
+
+      var httpStatus = typeof res.status === 'number' ? res.status : 0;
+      var finalUrl = res.finalUrl || url;
+      var body = typeof res.responseText === 'string' ? res.responseText : '';
+
+      if (httpStatus === 429) {
+        return {
+          code: normalized,
+          status: 'rate-limited',
+          httpStatus: httpStatus,
+          message: 'Geocaching.com zwrócił limit zapytań (HTTP 429).'
+        };
+      }
+      if (httpStatus === 403) {
+        return {
+          code: normalized,
+          status: 'blocked',
+          httpStatus: httpStatus,
+          message: 'Geocaching.com zablokował zapytanie (HTTP 403).'
+        };
+      }
+      if (httpStatus === 401) {
+        return {
+          code: normalized,
+          status: 'auth-required',
+          httpStatus: httpStatus,
+          message: 'Wymagane zalogowanie na Geocaching.com.'
+        };
+      }
+      if (httpStatus === 404) {
+        return { code: normalized, status: 'not-found', httpStatus: httpStatus };
+      }
+
+      var lowerBody = body.slice(0, 12000).toLowerCase();
+      if (
+        lowerBody.indexOf('cf-browser-verification') !== -1 ||
+        lowerBody.indexOf('challenge-platform') !== -1 ||
+        lowerBody.indexOf('attention required! | cloudflare') !== -1 ||
+        (lowerBody.indexOf('<title>just a moment') !== -1 && lowerBody.indexOf('cloudflare') !== -1)
+      ) {
+        return {
+          code: normalized,
+          status: 'blocked',
+          httpStatus: httpStatus,
+          message: 'Geocaching.com / Cloudflare wyświetlił zabezpieczenie anty-botowe.'
+        };
+      }
+
+      if (useSession && (/\/account\/signin/i.test(finalUrl) || /\/login\b/i.test(finalUrl))) {
+        return {
+          code: normalized,
+          status: 'auth-required',
+          httpStatus: httpStatus,
+          message: 'Twoja sesja na Geocaching.com wygasła - zaloguj się ponownie na geocaching.com.'
+        };
+      }
+
+      if (httpStatus >= 500 || (httpStatus > 0 && httpStatus >= 400)) {
+        return {
+          code: normalized,
+          status: 'error',
+          httpStatus: httpStatus,
+          message: 'Błąd odpowiedzi Geocaching.com (HTTP ' + httpStatus + ').'
+        };
+      }
+
+      var parsed = parseGcPageHtml(body, finalUrl, normalized);
+      parsed.httpStatus = httpStatus;
+      return parsed;
+    }
+
     document.addEventListener(EVT_REQUEST, async function (ev) {
       var req = safeParse(ev.detail);
       if (!req || !req.requestId || !req.action) return;
 
       try {
+        if (req.action === 'fetch-cache-info') {
+          var fetchPayload = req.payload || {};
+          var infoResult = await fetchSingleCacheInfo(
+            fetchPayload.code,
+            Boolean(fetchPayload.useSession)
+          );
+          reply(req.requestId, true, infoResult);
+          return;
+        }
+
         if (req.action === 'pull-incoming-drafts') {
           var rawIncoming = await gmGetAsync(INCOMING_DRAFTS_KEY, '');
           var parsedIncoming = safeParse(rawIncoming);
