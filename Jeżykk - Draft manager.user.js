@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jeżykk - Draft manager
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.6.5
+// @version      3.6.6
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       Jeżykk
 // @icon         https://draft.geopyra.pl/favicon.svg?v=jezykk1
@@ -35,7 +35,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.6.5';
+  var SCRIPT_VERSION = '3.6.6';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
   var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
@@ -2027,8 +2027,8 @@
       '  border-top-left-radius: 0 !important;',
       '  border-bottom-left-radius: 0 !important;',
       '  border-left: none !important;',
-      '  padding: 0 9px !important;',
-      '  min-width: 28px !important;',
+      '  padding: 0 8px !important;',
+      '  min-width: 32px !important;',
       '  display: inline-flex !important;',
       '  align-items: center !important;',
       '  justify-content: center !important;',
@@ -4340,24 +4340,22 @@
     sendToStudioBtn.type = 'button';
     sendToStudioBtn.className = 'gc-auto-btn gc-auto-btn-studio gc-auto-btn-studio-main';
 
-    var sendIconSpan = document.createElement('span');
-    sendIconSpan.className = 'gc-studio-btn-icon';
-
     var sendLabelSpan = document.createElement('span');
     sendLabelSpan.className = 'gc-studio-btn-label';
     sendLabelSpan.textContent = 'Edytuj w Jeżykk';
 
-    sendToStudioBtn.appendChild(sendIconSpan);
     sendToStudioBtn.appendChild(sendLabelSpan);
 
     var sendCaretBtn = document.createElement('button');
     sendCaretBtn.id = 'gc-send-to-studio-caret-btn';
     sendCaretBtn.type = 'button';
     sendCaretBtn.className = 'gc-auto-btn gc-auto-btn-studio gc-auto-btn-studio-caret';
-    sendCaretBtn.textContent = '▾';
-    sendCaretBtn.title = 'Ustaw tryb przekazywania treści (Blank / Short / Full)';
     sendCaretBtn.setAttribute('aria-haspopup', 'menu');
     sendCaretBtn.setAttribute('aria-expanded', 'false');
+
+    var sendIconSpan = document.createElement('span');
+    sendIconSpan.className = 'gc-studio-btn-icon';
+    sendCaretBtn.appendChild(sendIconSpan);
 
     var dropdownMenu = document.createElement('div');
     dropdownMenu.id = 'gc-send-to-studio-menu';
@@ -4374,7 +4372,9 @@
     function syncStudioModeUI() {
       var meta = STUDIO_MODE_META[selectedStudioMode] || STUDIO_MODE_META.fast;
       sendIconSpan.innerHTML = meta.iconSvg;
-      sendToStudioBtn.title = 'Edytuj w Jeżykk - aktywny tryb: ' + meta.shortName + '. Kliknij, aby przekazać drafty (strzałka obok zmienia tryb).';
+      sendToStudioBtn.title = 'Edytuj w Jeżykk - aktywny tryb: ' + meta.shortName + '. Kliknij, aby przekazać drafty (ikona obok zmienia tryb).';
+      sendCaretBtn.title = 'Aktywny tryb: ' + meta.shortName + ' - kliknij, aby zmienić (Blank / Short / Full)';
+      sendCaretBtn.setAttribute('aria-label', 'Zmień tryb przekazywania treści (aktualnie: ' + meta.shortName + ')');
 
       for (var i = 0; i < studioMenuItems.length; i++) {
         var entry = studioMenuItems[i];
