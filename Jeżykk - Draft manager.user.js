@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jeżykk - Draft manager
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.6.2
+// @version      3.6.4
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       Jeżykk
 // @icon         https://draft.geopyra.pl/favicon.svg?v=jezykk1
@@ -35,7 +35,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.6.2';
+  var SCRIPT_VERSION = '3.6.4';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
   var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
@@ -133,13 +133,32 @@
     return DEFAULT_STUDIO_ORIGIN;
   }
 
+  async function getTargetStudioOriginAsync() {
+    try {
+      var saved = await gmGetAsync(LAST_STUDIO_ORIGIN_KEY, '');
+      if (typeof saved === 'string' && /^https?:\/\//i.test(saved)) {
+        var parsed = new URL(saved);
+        if (STUDIO_HOSTS.indexOf(parsed.hostname.toLowerCase()) !== -1) {
+          return parsed.protocol + '//' + parsed.host;
+        }
+      }
+    } catch (e) {
+      // Fallback to sync lookup
+    }
+    return getTargetStudioOrigin();
+  }
+
   function getTargetStudioUrl() {
     return getTargetStudioOrigin() + '/';
   }
 
-  function getTargetStudioHostLabel() {
+  async function getTargetStudioUrlAsync() {
+    return (await getTargetStudioOriginAsync()) + '/';
+  }
+
+  function getTargetStudioHostLabel(urlOverride) {
     try {
-      return new URL(getTargetStudioUrl()).host;
+      return new URL(urlOverride || getTargetStudioUrl()).host;
     } catch (e) {
       return 'Jeżykk';
     }
@@ -1959,13 +1978,13 @@
       '}',
 
       '.gc-auto-bar .gc-auto-btn-primary {',
-      '  background: #FBF4E8 !important;',
-      '  border-color: #C79B63 !important;',
-      '  color: #7A4F20 !important;',
+      '  background: #94632D !important;',
+      '  border-color: #94632D !important;',
+      '  color: #FFFFFF !important;',
       '}',
       '.gc-auto-bar .gc-auto-btn-primary:hover:not(:disabled) {',
-      '  background: #F4E6CE !important;',
-      '  border-color: #94632D !important;',
+      '  background: #7A5022 !important;',
+      '  border-color: #7A5022 !important;',
       '}',
 
       '.gc-auto-bar .gc-auto-btn-studio {',
@@ -1978,15 +1997,71 @@
       '  border-color: #7A5022 !important;',
       '}',
 
-      '.gc-auto-bar .gc-auto-btn-studio-full {',
-      '  background: #FBF4E8 !important;',
-      '  border-color: #94632D !important;',
-      '  color: #7A4F20 !important;',
+      '.gc-studio-split-wrap {',
+      '  position: relative !important;',
+      '  display: inline-flex !important;',
+      '  align-items: stretch !important;',
       '}',
-      '.gc-auto-bar .gc-auto-btn-studio-full:hover:not(:disabled) {',
-      '  background: #F4E6CE !important;',
-      '  border-color: #7A5022 !important;',
+      '.gc-studio-split-wrap .gc-auto-btn-studio-main {',
+      '  border-top-right-radius: 0 !important;',
+      '  border-bottom-right-radius: 0 !important;',
+      '  border-right: 1px solid rgba(255, 255, 255, 0.28) !important;',
+      '}',
+      '.gc-studio-split-wrap .gc-auto-btn-studio-caret {',
+      '  border-top-left-radius: 0 !important;',
+      '  border-bottom-left-radius: 0 !important;',
+      '  border-left: none !important;',
+      '  padding: 0 9px !important;',
+      '  min-width: 28px !important;',
+      '  display: inline-flex !important;',
+      '  align-items: center !important;',
+      '  justify-content: center !important;',
+      '}',
+      '.gc-studio-dropdown {',
+      '  position: absolute !important;',
+      '  left: 0 !important;',
+      '  top: calc(100% + 4px) !important;',
+      '  z-index: 99999 !important;',
+      '  min-width: 260px !important;',
+      '  background: #FFFFFF !important;',
+      '  border: 1px solid #DECBB2 !important;',
+      '  border-radius: 9px !important;',
+      '  box-shadow: 0 10px 26px rgba(31, 41, 55, 0.16) !important;',
+      '  padding: 4px !important;',
+      '  display: none !important;',
+      '  flex-direction: column !important;',
+      '  gap: 2px !important;',
+      '}',
+      '.gc-studio-dropdown.is-open {',
+      '  display: flex !important;',
+      '}',
+      '.gc-studio-dropdown-item {',
+      '  appearance: none !important;',
+      '  border: none !important;',
+      '  background: transparent !important;',
+      '  text-align: left !important;',
+      '  padding: 7px 9px !important;',
+      '  border-radius: 6px !important;',
+      '  cursor: pointer !important;',
+      '  display: flex !important;',
+      '  flex-direction: column !important;',
+      '  gap: 2px !important;',
+      '  font-family: system-ui, -apple-system, sans-serif !important;',
+      '  color: #1F2937 !important;',
+      '  line-height: 1.25 !important;',
+      '}',
+      '.gc-studio-dropdown-item:hover:not(:disabled) {',
+      '  background: #FBF4E8 !important;',
+      '}',
+      '.gc-studio-dropdown-title {',
+      '  font-size: 12px !important;',
+      '  font-weight: 700 !important;',
       '  color: #5C3B17 !important;',
+      '}',
+      '.gc-studio-dropdown-desc {',
+      '  font-size: 11px !important;',
+      '  font-weight: 400 !important;',
+      '  color: #6B7280 !important;',
       '}',
 
       '#gc-studio-toolbar .gc-auto-btn-danger {',
@@ -2963,7 +3038,7 @@
 
   async function collectAllDraftsForStudio(options) {
     var opts = typeof options === 'function' ? { mode: 'full', onStatus: options } : (options || {});
-    var mode = opts.mode === 'fast' ? 'fast' : 'full';
+    var mode = opts.mode === 'fast' || opts.mode === 'empty' ? opts.mode : 'full';
     var onStatus = typeof opts.onStatus === 'function' ? opts.onStatus : null;
 
     var apiRecords = await fetchAllDraftsFromApiIfAvailable(mode === 'full');
@@ -3185,10 +3260,19 @@
       }
     }
 
-    // Dla wszystkich wpisów nadal oznaczonych jako ucięte (tryb szybki lub niedopobrane) usuń końcowy trzykropek (...) z treści
-    for (var sIdx = 0; sIdx < merged.length; sIdx++) {
-      if (merged[sIdx].isTruncated) {
-        merged[sIdx].text = stripTrailingPreviewEllipsis(merged[sIdx].text);
+    // Tryb "bez treści": wyczyść treść wszystkich draftów i nie oznaczaj ich jako ucięte
+    if (mode === 'empty') {
+      for (var eIdx = 0; eIdx < merged.length; eIdx++) {
+        merged[eIdx].text = '';
+        merged[eIdx].hasFullNote = true;
+        merged[eIdx].isTruncated = false;
+      }
+    } else {
+      // Dla wszystkich wpisów nadal oznaczonych jako ucięte (tryb szybki lub niedopobrane) usuń końcowy trzykropek (...) z treści
+      for (var sIdx = 0; sIdx < merged.length; sIdx++) {
+        if (merged[sIdx].isTruncated) {
+          merged[sIdx].text = stripTrailingPreviewEllipsis(merged[sIdx].text);
+        }
       }
     }
 
@@ -4113,23 +4197,66 @@
       }
     });
 
-    // 4. Przekaż drafty do Jeżykk - dwa przyciski: szybki (podgląd z listy bez trzykropka) oraz pełna treść
-    async function runSendDraftsToStudio(triggerBtn, mode) {
+    // 4. Przekaż drafty do Jeżykk - jeden kompaktowy przycisk dzielony (podgląd / pełna treść / bez treści)
+    var splitWrap = document.createElement('div');
+    splitWrap.id = 'gc-send-to-studio-wrap';
+    splitWrap.className = 'gc-studio-split-wrap';
+
+    var sendToStudioBtn = document.createElement('button');
+    sendToStudioBtn.id = 'gc-send-to-studio-btn';
+    sendToStudioBtn.type = 'button';
+    sendToStudioBtn.className = 'gc-auto-btn gc-auto-btn-studio gc-auto-btn-studio-main';
+    sendToStudioBtn.textContent = 'Edytuj w Jeżykk';
+    sendToStudioBtn.title = 'Szybko przekaż drafty z listy do Jeżykk (dłuższe wpisy bez końcowego trzykropka, oznaczone czerwoną flagą). Rozwiń strzałkę obok, aby pobrać pełną treść lub przekazać bez treści.';
+
+    var sendCaretBtn = document.createElement('button');
+    sendCaretBtn.id = 'gc-send-to-studio-caret-btn';
+    sendCaretBtn.type = 'button';
+    sendCaretBtn.className = 'gc-auto-btn gc-auto-btn-studio gc-auto-btn-studio-caret';
+    sendCaretBtn.textContent = '▾';
+    sendCaretBtn.title = 'Wybierz tryb przekazania draftów do Jeżykk (podgląd / pełna treść / bez treści)';
+    sendCaretBtn.setAttribute('aria-haspopup', 'menu');
+    sendCaretBtn.setAttribute('aria-expanded', 'false');
+
+    var dropdownMenu = document.createElement('div');
+    dropdownMenu.id = 'gc-send-to-studio-menu';
+    dropdownMenu.className = 'gc-studio-dropdown';
+    dropdownMenu.setAttribute('role', 'menu');
+
+    function closeStudioMenu() {
+      dropdownMenu.classList.remove('is-open');
+      sendCaretBtn.setAttribute('aria-expanded', 'false');
+    }
+
+    function toggleStudioMenu(ev) {
+      if (ev) ev.stopPropagation();
       if (isToolbarBusy) return;
+      var willOpen = !dropdownMenu.classList.contains('is-open');
+      if (willOpen) {
+        dropdownMenu.classList.add('is-open');
+        sendCaretBtn.setAttribute('aria-expanded', 'true');
+      } else {
+        closeStudioMenu();
+      }
+    }
+
+    async function runSendDraftsToStudio(mode) {
+      if (isToolbarBusy) return;
+      closeStudioMenu();
       isToolbarBusy = true;
-      var originalText = triggerBtn.textContent;
+      var originalText = sendToStudioBtn.textContent;
       setToolbarDisabled(true);
 
       try {
         await scrollAllDraftsIntoView(function (count, step) {
-          triggerBtn.textContent = 'Przewijanie (' + step + ') - ' + count + '…';
+          sendToStudioBtn.textContent = 'Przewijanie (' + step + ') - ' + count + '…';
         });
 
-        triggerBtn.textContent = 'Zbieranie draftów…';
+        sendToStudioBtn.textContent = 'Zbieranie draftów…';
         var bundle = await collectAllDraftsForStudio({
           mode: mode,
           onStatus: function (statusLabel) {
-            triggerBtn.textContent = statusLabel;
+            sendToStudioBtn.textContent = statusLabel;
           }
         });
 
@@ -4159,30 +4286,25 @@
           // ignore sync fallback error
         }
 
-        var targetUrl = getTargetStudioUrl();
-        var targetHost = getTargetStudioHostLabel();
-        triggerBtn.textContent = 'Otwieranie ' + targetHost + ' (' + bundle.records.length + ')…';
+        var targetUrl = await getTargetStudioUrlAsync();
+        var targetHost = getTargetStudioHostLabel(targetUrl);
+        sendToStudioBtn.textContent = 'Otwieranie ' + targetHost + ' (' + bundle.records.length + ')…';
 
-        // 1) Jeśli mamy już uchwyt do karty Jeżykk otwartej z tej strony - natychmiast ją aktywuj
-        if (studioWindowRef && !studioWindowRef.closed) {
-          try {
-            studioWindowRef.focus();
-            triggerBtn.textContent = '✓ Przekazano (' + bundle.records.length + ') - aktywowano ' + targetHost;
-            await sleep(1400);
-            return;
-          } catch (e) {
-            studioWindowRef = null;
-          }
+        // Preferuj GM_openInTab - działa niezawodnie nawet po długim async/await (nie blokuje go przeglądarka i zawsze przełącza na kartę Jeżykk)
+        if (typeof GM_openInTab === 'function') {
+          GM_openInTab(targetUrl, { active: true, insert: true, setParent: true });
+          sendToStudioBtn.textContent = '✓ Otwarto ' + targetHost + ' (' + bundle.records.length + ')';
+          await sleep(1200);
+          return;
         }
 
-        // 2) Otwórz lub aktywuj nazwaną kartę Jeżykk, a w razie blokady popupów użyj GM_openInTab
+        // Fallback, gdy menedżer skryptów nie udostępnia GM_openInTab
         var openedWin = null;
         try {
           openedWin = window.open(targetUrl, STUDIO_WINDOW_NAME);
         } catch (e) {
           openedWin = null;
         }
-
         if (openedWin && !openedWin.closed) {
           studioWindowRef = openedWin;
           try {
@@ -4190,8 +4312,6 @@
           } catch (e) {
             // ignore focus restriction
           }
-        } else if (typeof GM_openInTab === 'function') {
-          GM_openInTab(targetUrl, { active: true, insert: true, setParent: true });
         } else {
           window.open(targetUrl, '_blank', 'noopener');
         }
@@ -4201,29 +4321,72 @@
       } finally {
         isToolbarBusy = false;
         setToolbarDisabled(false);
-        triggerBtn.textContent = originalText;
+        sendToStudioBtn.textContent = originalText;
       }
     }
 
-    var sendToStudioBtn = document.createElement('button');
-    sendToStudioBtn.id = 'gc-send-to-studio-btn';
-    sendToStudioBtn.type = 'button';
-    sendToStudioBtn.className = 'gc-auto-btn gc-auto-btn-studio';
-    sendToStudioBtn.textContent = 'Edytuj w Jeżykk';
-    sendToStudioBtn.title = 'Szybko przekaż drafty z listy do Jeżykk (dłuższe wpisy jako ucięty podgląd bez końcowego trzykropka, oznaczone czerwoną flagą)';
+    function createStudioMenuItem(title, desc, mode) {
+      var itemBtn = document.createElement('button');
+      itemBtn.type = 'button';
+      itemBtn.className = 'gc-studio-dropdown-item';
+      itemBtn.setAttribute('role', 'menuitem');
+
+      var titleSpan = document.createElement('span');
+      titleSpan.className = 'gc-studio-dropdown-title';
+      titleSpan.textContent = title;
+
+      var descSpan = document.createElement('span');
+      descSpan.className = 'gc-studio-dropdown-desc';
+      descSpan.textContent = desc;
+
+      itemBtn.appendChild(titleSpan);
+      itemBtn.appendChild(descSpan);
+      itemBtn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        runSendDraftsToStudio(mode);
+      });
+      return itemBtn;
+    }
+
+    dropdownMenu.appendChild(
+      createStudioMenuItem(
+        'Szybko (podgląd z listy)',
+        'Natychmiastowo - usuwa końcowy „…” i oznacza ucięte logi czerwoną flagą',
+        'fast'
+      )
+    );
+    dropdownMenu.appendChild(
+      createStudioMenuItem(
+        'Pełna treść logów',
+        'Dopobiera w tle pełne treści dla dłuższych draftów',
+        'full'
+      )
+    );
+    dropdownMenu.appendChild(
+      createStudioMenuItem(
+        'Bez treści (czyste logi)',
+        'Przekazuje kody GC, daty, godziny i typy z pustym polem treści',
+        'empty'
+      )
+    );
+
     sendToStudioBtn.addEventListener('click', function () {
-      runSendDraftsToStudio(sendToStudioBtn, 'fast');
+      runSendDraftsToStudio('fast');
+    });
+    sendCaretBtn.addEventListener('click', toggleStudioMenu);
+
+    document.addEventListener('click', function (ev) {
+      if (!splitWrap.contains(ev.target)) {
+        closeStudioMenu();
+      }
+    });
+    document.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape') closeStudioMenu();
     });
 
-    var sendToStudioFullBtn = document.createElement('button');
-    sendToStudioFullBtn.id = 'gc-send-to-studio-full-btn';
-    sendToStudioFullBtn.type = 'button';
-    sendToStudioFullBtn.className = 'gc-auto-btn gc-auto-btn-studio-full';
-    sendToStudioFullBtn.textContent = 'Edytuj w Jeżykk (pełna treść)';
-    sendToStudioFullBtn.title = 'Przekaż drafty do Jeżykk z dopobraniem pełnej treści dla długich wpisów';
-    sendToStudioFullBtn.addEventListener('click', function () {
-      runSendDraftsToStudio(sendToStudioFullBtn, 'full');
-    });
+    splitWrap.appendChild(sendToStudioBtn);
+    splitWrap.appendChild(sendCaretBtn);
+    splitWrap.appendChild(dropdownMenu);
 
     // 5. Usuń wszystkie drafty (odsunięte na prawą stronę górnego paska)
     var deleteAllBtn = document.createElement('button');
@@ -4244,8 +4407,7 @@
       nativeDeleteAll.click();
     });
 
-    studioBar.appendChild(sendToStudioBtn);
-    studioBar.appendChild(sendToStudioFullBtn);
+    studioBar.appendChild(splitWrap);
     studioBar.appendChild(deleteAllBtn);
 
     bar.appendChild(favBtn);
