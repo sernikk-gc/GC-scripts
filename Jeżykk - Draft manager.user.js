@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jeżykk - Draft manager
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.6.8
+// @version      3.6.9
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       Jeżykk
 // @icon         https://draft.geopyra.pl/favicon.svg?v=jezykk1
@@ -35,7 +35,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.6.8';
+  var SCRIPT_VERSION = '3.6.9';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
   var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
@@ -4509,7 +4509,8 @@
           cacheNames: bundle.cacheNames,
           cacheTypes: bundle.cacheTypes,
           favoriteCodes: bundle.favoriteCodes,
-          truncatedIndices: bundle.truncatedIndices || []
+          truncatedIndices: bundle.truncatedIndices || [],
+          importMode: mode === 'empty' || mode === 'full' ? mode : 'fast'
         };
 
         var serializedPayload = JSON.stringify(transferPayload);
