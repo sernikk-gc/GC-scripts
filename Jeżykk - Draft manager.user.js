@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jeżykk - Draft manager
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.6.6
+// @version      3.6.8
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       Jeżykk
 // @icon         https://draft.geopyra.pl/favicon.svg?v=jezykk1
@@ -35,7 +35,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.6.6';
+  var SCRIPT_VERSION = '3.6.8';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
   var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
@@ -445,6 +445,51 @@
       return parsedFav;
     }
 
+    function decodeGcHintRot13(raw) {
+      if (!raw) return '';
+      var out = '';
+      var inBracket = false;
+      for (var i = 0; i < raw.length; i++) {
+        var ch = raw[i];
+        if (ch === '[') {
+          inBracket = true;
+          out += ch;
+          continue;
+        }
+        if (ch === ']') {
+          inBracket = false;
+          out += ch;
+          continue;
+        }
+        if (inBracket) {
+          out += ch;
+          continue;
+        }
+        var charCode = raw.charCodeAt(i);
+        if (charCode >= 65 && charCode <= 90) {
+          out += String.fromCharCode(((charCode - 65 + 13) % 26) + 65);
+        } else if (charCode >= 97 && charCode <= 122) {
+          out += String.fromCharCode(((charCode - 97 + 13) % 26) + 97);
+        } else {
+          out += ch;
+        }
+      }
+      return out.replace(/\s+/g, ' ').trim();
+    }
+
+    function normalizeDecodedHint(rawHtmlOrText) {
+      if (!rawHtmlOrText) return undefined;
+      var withSpaces = String(rawHtmlOrText).replace(/<br\s*\/?>/gi, ' ');
+      var plain = stripHtmlToPlain(withSpaces);
+      if (!plain) return undefined;
+      var decoded = decodeGcHintRot13(plain);
+      if (!decoded) return undefined;
+      if (/^(?:no hints available\.?|brak podpowiedzi\.?)$/i.test(decoded)) {
+        return undefined;
+      }
+      return decoded.length > 320 ? decoded.slice(0, 317).trim() + '…' : decoded;
+    }
+
     function parseGcPageHtml(html, finalUrl, code) {
       var headEndIdx = html.search(/<\/head>/i);
       var headHtml = headEndIdx !== -1 ? html.slice(0, headEndIdx + 7) : html.slice(0, 32768);
@@ -452,7 +497,17 @@
       var doc = null;
       if (typeof DOMParser === 'function') {
         try {
-          doc = new DOMParser().parseFromString(html, 'text/html');
+          // Odetnij ciężką dolną sekcję logów przed DOMParserem (wszystkie metadane, hint i FP są powyżej logbooka)
+          var logSectionCut = html.search(
+            /id=(["'])(?:cache_logs_table|cache_logs_container|ctl00_ContentBody_LogBook)\1/i
+          );
+          var htmlForDom =
+            logSectionCut > 4000
+              ? html.slice(0, logSectionCut)
+              : html.length > 240000
+              ? html.slice(0, 240000)
+              : html;
+          doc = new DOMParser().parseFromString(htmlForDom, 'text/html');
         } catch (e) {
           doc = null;
         }
@@ -475,6 +530,7 @@
       var owner = undefined;
       var location = undefined;
       var descriptionSnippet = undefined;
+      var hint = undefined;
       var favoritePoints = undefined;
 
       // 1) Nazwa z DOM (zalogowana strona) lub z nagłówka og:title
@@ -760,6 +816,20 @@
         }
       }
 
+      // 6) Podpowiedź (Hint) - automatycznie odkodowana z ROT13 (z zachowaniem fragmentów w [...])
+      if (doc) {
+        var hintEl = doc.getElementById('div_hint');
+        if (hintEl) {
+          hint = normalizeDecodedHint(hintEl.innerHTML || hintEl.textContent || '');
+        }
+      }
+      if (!hint) {
+        var domHintMatch = html.match(/id=(["'])div_hint\1[^>]*>([\s\S]*?)<\/div>/i);
+        if (domHintMatch && domHintMatch[2]) {
+          hint = normalizeDecodedHint(domHintMatch[2]);
+        }
+      }
+
       var hasRichMeta =
         difficulty !== undefined ||
         terrain !== undefined ||
@@ -767,6 +837,7 @@
         Boolean(owner) ||
         Boolean(location) ||
         Boolean(descriptionSnippet) ||
+        Boolean(hint) ||
         favoritePoints !== undefined;
 
       if (name) {
@@ -780,6 +851,7 @@
           owner: owner,
           location: location,
           descriptionSnippet: descriptionSnippet,
+          hint: hint,
           favoritePoints: favoritePoints,
           loggedInPage: loggedInPage,
           source: hasRichMeta ? 'gc-head' : 'gc-slug',
