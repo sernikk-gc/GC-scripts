@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jeżykk - Draft manager
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.6.4
+// @version      3.6.5
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       Jeżykk
 // @icon         https://draft.geopyra.pl/favicon.svg?v=jezykk1
@@ -35,7 +35,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.6.4';
+  var SCRIPT_VERSION = '3.6.5';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
   var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
@@ -65,6 +65,7 @@
 
   // Klucz mostka odwrotnego (geocaching.com/account/drafts -> Jeżykk)
   var INCOMING_DRAFTS_KEY = 'geodraft_bridge_incoming_drafts_v1';
+  var STUDIO_TRANSFER_MODE_KEY = 'jezykk_studio_transfer_mode_v1';
 
   var EVT_PING = 'geodraft-bridge:ping';
   var EVT_READY = 'geodraft-bridge:ready';
@@ -2006,6 +2007,21 @@
       '  border-top-right-radius: 0 !important;',
       '  border-bottom-right-radius: 0 !important;',
       '  border-right: 1px solid rgba(255, 255, 255, 0.28) !important;',
+      '  gap: 6px !important;',
+      '}',
+      '.gc-studio-btn-icon {',
+      '  display: inline-flex !important;',
+      '  align-items: center !important;',
+      '  justify-content: center !important;',
+      '  width: 14px !important;',
+      '  height: 14px !important;',
+      '  flex-shrink: 0 !important;',
+      '  opacity: 0.95 !important;',
+      '}',
+      '.gc-studio-btn-icon svg {',
+      '  width: 14px !important;',
+      '  height: 14px !important;',
+      '  display: block !important;',
       '}',
       '.gc-studio-split-wrap .gc-auto-btn-studio-caret {',
       '  border-top-left-radius: 0 !important;',
@@ -2022,12 +2038,12 @@
       '  left: 0 !important;',
       '  top: calc(100% + 4px) !important;',
       '  z-index: 99999 !important;',
-      '  min-width: 260px !important;',
+      '  min-width: 285px !important;',
       '  background: #FFFFFF !important;',
       '  border: 1px solid #DECBB2 !important;',
       '  border-radius: 9px !important;',
       '  box-shadow: 0 10px 26px rgba(31, 41, 55, 0.16) !important;',
-      '  padding: 4px !important;',
+      '  padding: 5px !important;',
       '  display: none !important;',
       '  flex-direction: column !important;',
       '  gap: 2px !important;',
@@ -2035,23 +2051,81 @@
       '.gc-studio-dropdown.is-open {',
       '  display: flex !important;',
       '}',
+      '.gc-studio-dropdown-header {',
+      '  padding: 4px 8px 5px 8px !important;',
+      '  font-family: system-ui, -apple-system, sans-serif !important;',
+      '  font-size: 10px !important;',
+      '  font-weight: 700 !important;',
+      '  text-transform: uppercase !important;',
+      '  letter-spacing: 0.04em !important;',
+      '  color: #8C7B68 !important;',
+      '  border-bottom: 1px solid #F1EAE0 !important;',
+      '  margin-bottom: 2px !important;',
+      '}',
       '.gc-studio-dropdown-item {',
       '  appearance: none !important;',
-      '  border: none !important;',
+      '  border: 1px solid transparent !important;',
       '  background: transparent !important;',
       '  text-align: left !important;',
-      '  padding: 7px 9px !important;',
+      '  padding: 7px 8px !important;',
       '  border-radius: 6px !important;',
       '  cursor: pointer !important;',
       '  display: flex !important;',
-      '  flex-direction: column !important;',
-      '  gap: 2px !important;',
+      '  flex-direction: row !important;',
+      '  align-items: flex-start !important;',
+      '  gap: 8px !important;',
       '  font-family: system-ui, -apple-system, sans-serif !important;',
       '  color: #1F2937 !important;',
       '  line-height: 1.25 !important;',
+      '  transition: background-color 0.12s ease, border-color 0.12s ease !important;',
       '}',
       '.gc-studio-dropdown-item:hover:not(:disabled) {',
       '  background: #FBF4E8 !important;',
+      '}',
+      '.gc-studio-dropdown-item.is-selected {',
+      '  background: #FAF3E6 !important;',
+      '  border-color: #E2CCA9 !important;',
+      '}',
+      '.gc-studio-check {',
+      '  width: 15px !important;',
+      '  height: 15px !important;',
+      '  margin-top: 1px !important;',
+      '  border-radius: 4px !important;',
+      '  border: 1.5px solid #C7B9A5 !important;',
+      '  background: #FFFFFF !important;',
+      '  display: inline-flex !important;',
+      '  align-items: center !important;',
+      '  justify-content: center !important;',
+      '  flex-shrink: 0 !important;',
+      '  color: #FFFFFF !important;',
+      '  font-size: 10px !important;',
+      '  font-weight: 800 !important;',
+      '  line-height: 1 !important;',
+      '}',
+      '.gc-studio-dropdown-item.is-selected .gc-studio-check {',
+      '  background: #94632D !important;',
+      '  border-color: #94632D !important;',
+      '}',
+      '.gc-studio-item-icon {',
+      '  display: inline-flex !important;',
+      '  align-items: center !important;',
+      '  justify-content: center !important;',
+      '  width: 15px !important;',
+      '  height: 15px !important;',
+      '  margin-top: 1px !important;',
+      '  flex-shrink: 0 !important;',
+      '  color: #7A4F20 !important;',
+      '}',
+      '.gc-studio-item-icon svg {',
+      '  width: 15px !important;',
+      '  height: 15px !important;',
+      '  display: block !important;',
+      '}',
+      '.gc-studio-item-text {',
+      '  display: flex !important;',
+      '  flex-direction: column !important;',
+      '  gap: 2px !important;',
+      '  min-width: 0 !important;',
       '}',
       '.gc-studio-dropdown-title {',
       '  font-size: 12px !important;',
@@ -4197,7 +4271,66 @@
       }
     });
 
-    // 4. Przekaż drafty do Jeżykk - jeden kompaktowy przycisk dzielony (podgląd / pełna treść / bez treści)
+    // 4. Przekaż drafty do Jeżykk - przycisk dzielony z wyborem trybu (Blank / Short / Full) zapamiętywanym jak ustawienie
+    var STUDIO_MODE_META = {
+      empty: {
+        shortName: 'Bez treści (Blank)',
+        title: 'Bez treści (Blank)',
+        desc: 'Przekazuje kody GC, daty, godziny i typy z pustym polem treści',
+        iconSvg:
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+          '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>' +
+          '<polyline points="14 2 14 8 20 8"/>' +
+          '</svg>'
+      },
+      fast: {
+        shortName: 'Skrócona treść (Short)',
+        title: 'Skrócona treść (Short)',
+        desc: 'Szybki podgląd z listy bez końcowego „…”, ucięte z czerwoną flagą',
+        iconSvg:
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+          '<path d="M14 2H6a2 2 0 0 0-2 2v16l4-2.5L12 20l4-2.5L20 20V8z"/>' +
+          '<polyline points="14 2 14 8 20 8"/>' +
+          '<line x1="8" y1="11" x2="16" y2="11"/>' +
+          '<line x1="8" y1="14.5" x2="12.5" y2="14.5"/>' +
+          '</svg>'
+      },
+      full: {
+        shortName: 'Pełna treść (Full)',
+        title: 'Pełna treść (Full)',
+        desc: 'Dopobiera w tle pełne treści dla dłuższych draftów',
+        iconSvg:
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+          '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>' +
+          '<polyline points="14 2 14 8 20 8"/>' +
+          '<line x1="8" y1="12" x2="16" y2="12"/>' +
+          '<line x1="8" y1="15.5" x2="16" y2="15.5"/>' +
+          '<line x1="8" y1="19" x2="13" y2="19"/>' +
+          '</svg>'
+      }
+    };
+
+    function getSavedStudioTransferMode() {
+      try {
+        var saved = GM_getValue(STUDIO_TRANSFER_MODE_KEY, 'fast');
+        if (saved === 'empty' || saved === 'fast' || saved === 'full') return saved;
+      } catch (e) {
+        // ignore storage read error
+      }
+      return 'fast';
+    }
+
+    function saveStudioTransferMode(mode) {
+      try {
+        GM_setValue(STUDIO_TRANSFER_MODE_KEY, mode);
+      } catch (e) {
+        // ignore sync write error
+      }
+      gmSetAsync(STUDIO_TRANSFER_MODE_KEY, mode).catch(function () {});
+    }
+
+    var selectedStudioMode = getSavedStudioTransferMode();
+
     var splitWrap = document.createElement('div');
     splitWrap.id = 'gc-send-to-studio-wrap';
     splitWrap.className = 'gc-studio-split-wrap';
@@ -4206,15 +4339,23 @@
     sendToStudioBtn.id = 'gc-send-to-studio-btn';
     sendToStudioBtn.type = 'button';
     sendToStudioBtn.className = 'gc-auto-btn gc-auto-btn-studio gc-auto-btn-studio-main';
-    sendToStudioBtn.textContent = 'Edytuj w Jeżykk';
-    sendToStudioBtn.title = 'Szybko przekaż drafty z listy do Jeżykk (dłuższe wpisy bez końcowego trzykropka, oznaczone czerwoną flagą). Rozwiń strzałkę obok, aby pobrać pełną treść lub przekazać bez treści.';
+
+    var sendIconSpan = document.createElement('span');
+    sendIconSpan.className = 'gc-studio-btn-icon';
+
+    var sendLabelSpan = document.createElement('span');
+    sendLabelSpan.className = 'gc-studio-btn-label';
+    sendLabelSpan.textContent = 'Edytuj w Jeżykk';
+
+    sendToStudioBtn.appendChild(sendIconSpan);
+    sendToStudioBtn.appendChild(sendLabelSpan);
 
     var sendCaretBtn = document.createElement('button');
     sendCaretBtn.id = 'gc-send-to-studio-caret-btn';
     sendCaretBtn.type = 'button';
     sendCaretBtn.className = 'gc-auto-btn gc-auto-btn-studio gc-auto-btn-studio-caret';
     sendCaretBtn.textContent = '▾';
-    sendCaretBtn.title = 'Wybierz tryb przekazania draftów do Jeżykk (podgląd / pełna treść / bez treści)';
+    sendCaretBtn.title = 'Ustaw tryb przekazywania treści (Blank / Short / Full)';
     sendCaretBtn.setAttribute('aria-haspopup', 'menu');
     sendCaretBtn.setAttribute('aria-expanded', 'false');
 
@@ -4222,6 +4363,27 @@
     dropdownMenu.id = 'gc-send-to-studio-menu';
     dropdownMenu.className = 'gc-studio-dropdown';
     dropdownMenu.setAttribute('role', 'menu');
+
+    var dropdownHeader = document.createElement('div');
+    dropdownHeader.className = 'gc-studio-dropdown-header';
+    dropdownHeader.textContent = 'Tryb przekazywania treści';
+    dropdownMenu.appendChild(dropdownHeader);
+
+    var studioMenuItems = [];
+
+    function syncStudioModeUI() {
+      var meta = STUDIO_MODE_META[selectedStudioMode] || STUDIO_MODE_META.fast;
+      sendIconSpan.innerHTML = meta.iconSvg;
+      sendToStudioBtn.title = 'Edytuj w Jeżykk - aktywny tryb: ' + meta.shortName + '. Kliknij, aby przekazać drafty (strzałka obok zmienia tryb).';
+
+      for (var i = 0; i < studioMenuItems.length; i++) {
+        var entry = studioMenuItems[i];
+        var isActive = entry.mode === selectedStudioMode;
+        entry.btn.classList.toggle('is-selected', isActive);
+        entry.btn.setAttribute('aria-checked', isActive ? 'true' : 'false');
+        entry.checkEl.textContent = isActive ? '✓' : '';
+      }
+    }
 
     function closeStudioMenu() {
       dropdownMenu.classList.remove('is-open');
@@ -4244,19 +4406,19 @@
       if (isToolbarBusy) return;
       closeStudioMenu();
       isToolbarBusy = true;
-      var originalText = sendToStudioBtn.textContent;
+      var originalLabel = 'Edytuj w Jeżykk';
       setToolbarDisabled(true);
 
       try {
         await scrollAllDraftsIntoView(function (count, step) {
-          sendToStudioBtn.textContent = 'Przewijanie (' + step + ') - ' + count + '…';
+          sendLabelSpan.textContent = 'Przewijanie (' + step + ') - ' + count + '…';
         });
 
-        sendToStudioBtn.textContent = 'Zbieranie draftów…';
+        sendLabelSpan.textContent = 'Zbieranie draftów…';
         var bundle = await collectAllDraftsForStudio({
           mode: mode,
           onStatus: function (statusLabel) {
-            sendToStudioBtn.textContent = statusLabel;
+            sendLabelSpan.textContent = statusLabel;
           }
         });
 
@@ -4288,12 +4450,12 @@
 
         var targetUrl = await getTargetStudioUrlAsync();
         var targetHost = getTargetStudioHostLabel(targetUrl);
-        sendToStudioBtn.textContent = 'Otwieranie ' + targetHost + ' (' + bundle.records.length + ')…';
+        sendLabelSpan.textContent = 'Otwieranie ' + targetHost + ' (' + bundle.records.length + ')…';
 
         // Preferuj GM_openInTab - działa niezawodnie nawet po długim async/await (nie blokuje go przeglądarka i zawsze przełącza na kartę Jeżykk)
         if (typeof GM_openInTab === 'function') {
           GM_openInTab(targetUrl, { active: true, insert: true, setParent: true });
-          sendToStudioBtn.textContent = '✓ Otwarto ' + targetHost + ' (' + bundle.records.length + ')';
+          sendLabelSpan.textContent = '✓ Otwarto ' + targetHost + ' (' + bundle.records.length + ')';
           await sleep(1200);
           return;
         }
@@ -4321,57 +4483,65 @@
       } finally {
         isToolbarBusy = false;
         setToolbarDisabled(false);
-        sendToStudioBtn.textContent = originalText;
+        sendLabelSpan.textContent = originalLabel;
+        syncStudioModeUI();
       }
     }
 
-    function createStudioMenuItem(title, desc, mode) {
+    function createStudioMenuItem(mode) {
+      var meta = STUDIO_MODE_META[mode];
       var itemBtn = document.createElement('button');
       itemBtn.type = 'button';
       itemBtn.className = 'gc-studio-dropdown-item';
-      itemBtn.setAttribute('role', 'menuitem');
+      itemBtn.setAttribute('role', 'menuitemradio');
+      itemBtn.setAttribute('aria-checked', 'false');
+
+      var checkEl = document.createElement('span');
+      checkEl.className = 'gc-studio-check';
+      checkEl.setAttribute('aria-hidden', 'true');
+
+      var iconEl = document.createElement('span');
+      iconEl.className = 'gc-studio-item-icon';
+      iconEl.innerHTML = meta.iconSvg;
+
+      var textWrap = document.createElement('span');
+      textWrap.className = 'gc-studio-item-text';
 
       var titleSpan = document.createElement('span');
       titleSpan.className = 'gc-studio-dropdown-title';
-      titleSpan.textContent = title;
+      titleSpan.textContent = meta.title;
 
       var descSpan = document.createElement('span');
       descSpan.className = 'gc-studio-dropdown-desc';
-      descSpan.textContent = desc;
+      descSpan.textContent = meta.desc;
 
-      itemBtn.appendChild(titleSpan);
-      itemBtn.appendChild(descSpan);
+      textWrap.appendChild(titleSpan);
+      textWrap.appendChild(descSpan);
+
+      itemBtn.appendChild(checkEl);
+      itemBtn.appendChild(iconEl);
+      itemBtn.appendChild(textWrap);
+
       itemBtn.addEventListener('click', function (ev) {
         ev.stopPropagation();
-        runSendDraftsToStudio(mode);
+        selectedStudioMode = mode;
+        saveStudioTransferMode(mode);
+        syncStudioModeUI();
+        closeStudioMenu();
       });
+
+      studioMenuItems.push({ mode: mode, btn: itemBtn, checkEl: checkEl });
       return itemBtn;
     }
 
-    dropdownMenu.appendChild(
-      createStudioMenuItem(
-        'Szybko (podgląd z listy)',
-        'Natychmiastowo - usuwa końcowy „…” i oznacza ucięte logi czerwoną flagą',
-        'fast'
-      )
-    );
-    dropdownMenu.appendChild(
-      createStudioMenuItem(
-        'Pełna treść logów',
-        'Dopobiera w tle pełne treści dla dłuższych draftów',
-        'full'
-      )
-    );
-    dropdownMenu.appendChild(
-      createStudioMenuItem(
-        'Bez treści (czyste logi)',
-        'Przekazuje kody GC, daty, godziny i typy z pustym polem treści',
-        'empty'
-      )
-    );
+    // Kolejność: Blank -> Short -> Full
+    dropdownMenu.appendChild(createStudioMenuItem('empty'));
+    dropdownMenu.appendChild(createStudioMenuItem('fast'));
+    dropdownMenu.appendChild(createStudioMenuItem('full'));
+    syncStudioModeUI();
 
     sendToStudioBtn.addEventListener('click', function () {
-      runSendDraftsToStudio('fast');
+      runSendDraftsToStudio(selectedStudioMode);
     });
     sendCaretBtn.addEventListener('click', toggleStudioMenu);
 
