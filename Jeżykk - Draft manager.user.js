@@ -1,13 +1,16 @@
 // ==UserScript==
 // @name         Jeżykk - Draft manager
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.6.9
+// @version      3.7.0
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       Jeżykk
 // @icon         https://draft.geopyra.pl/favicon.svg?v=jezykk1
 // @updateURL    https://github.com/sernikk-gc/GC-scripts/raw/refs/heads/main/Je%C5%BCykk%20-%20Draft%20manager.user.js
 // @downloadURL  https://github.com/sernikk-gc/GC-scripts/raw/refs/heads/main/Je%C5%BCykk%20-%20Draft%20manager.user.js
+// @match        https://ais-dev-uxl3m75qxi5nxprzrawf7x-1040443276108.europe-west2.run.app/*
+// @match        https://ais-pre-uxl3m75qxi5nxprzrawf7x-1040443276108.europe-west2.run.app/*
 // @match        https://draft.geopyra.pl/*
+// @include      /^https:\/\/ais-(?:dev|pre)-[a-z0-9.-]+\.run\.app\/.*$/
 // @match        https://www.geocaching.com/account/drafts*
 // @match        https://www.geocaching.com/live/geocache/*
 // @match        https://www.geocaching.com/geocache/*
@@ -35,11 +38,11 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.6.9';
+  var SCRIPT_VERSION = '3.7.0';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
   var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
-  var STUDIO_HOSTS = ["draft.geopyra.pl"];
+  var STUDIO_HOSTS = ["ais-dev-uxl3m75qxi5nxprzrawf7x-1040443276108.europe-west2.run.app","ais-pre-uxl3m75qxi5nxprzrawf7x-1040443276108.europe-west2.run.app","draft.geopyra.pl"];
   var LAST_STUDIO_ORIGIN_KEY = 'jezykk_last_studio_origin_v1';
   var STUDIO_WINDOW_NAME = 'jezykk_draft_manager';
 
@@ -73,9 +76,14 @@
   var EVT_RESPONSE = 'geodraft-bridge:response';
   var EVT_INCOMING_DRAFTS = 'geodraft-bridge:incoming-drafts';
 
+  function isAllowedStudioHost(hostname) {
+    var h = String(hostname || '').toLowerCase();
+    return STUDIO_HOSTS.indexOf(h) !== -1 || /^ais-(?:dev|pre)-[a-z0-9.-]+\.run\.app$/i.test(h);
+  }
+
   var host = window.location.hostname.toLowerCase();
   var isGeocaching = host === 'www.geocaching.com' || host.endsWith('.geocaching.com');
-  var isStudioHost = STUDIO_HOSTS.indexOf(host) !== -1;
+  var isStudioHost = isAllowedStudioHost(host);
 
   function safeParse(raw) {
     if (typeof raw === 'string') {
@@ -124,7 +132,7 @@
       var saved = GM_getValue(LAST_STUDIO_ORIGIN_KEY, '');
       if (typeof saved === 'string' && /^https?:\/\//i.test(saved)) {
         var parsed = new URL(saved);
-        if (STUDIO_HOSTS.indexOf(parsed.hostname.toLowerCase()) !== -1) {
+        if (isAllowedStudioHost(parsed.hostname)) {
           return parsed.protocol + '//' + parsed.host;
         }
       }
@@ -139,7 +147,7 @@
       var saved = await gmGetAsync(LAST_STUDIO_ORIGIN_KEY, '');
       if (typeof saved === 'string' && /^https?:\/\//i.test(saved)) {
         var parsed = new URL(saved);
-        if (STUDIO_HOSTS.indexOf(parsed.hostname.toLowerCase()) !== -1) {
+        if (isAllowedStudioHost(parsed.hostname)) {
           return parsed.protocol + '//' + parsed.host;
         }
       }
