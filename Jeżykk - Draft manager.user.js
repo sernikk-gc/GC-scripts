@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jeżykk - Draft manager
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.7.0
+// @version      3.7.1
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       Jeżykk
 // @icon         https://draft.geopyra.pl/favicon.svg?v=jezykk1
@@ -38,7 +38,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.7.0';
+  var SCRIPT_VERSION = '3.7.1';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
   var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
@@ -128,33 +128,11 @@
   }
 
   function getTargetStudioOrigin() {
-    try {
-      var saved = GM_getValue(LAST_STUDIO_ORIGIN_KEY, '');
-      if (typeof saved === 'string' && /^https?:\/\//i.test(saved)) {
-        var parsed = new URL(saved);
-        if (isAllowedStudioHost(parsed.hostname)) {
-          return parsed.protocol + '//' + parsed.host;
-        }
-      }
-    } catch (e) {
-      // Fallback to default origin
-    }
     return DEFAULT_STUDIO_ORIGIN;
   }
 
   async function getTargetStudioOriginAsync() {
-    try {
-      var saved = await gmGetAsync(LAST_STUDIO_ORIGIN_KEY, '');
-      if (typeof saved === 'string' && /^https?:\/\//i.test(saved)) {
-        var parsed = new URL(saved);
-        if (isAllowedStudioHost(parsed.hostname)) {
-          return parsed.protocol + '//' + parsed.host;
-        }
-      }
-    } catch (e) {
-      // Fallback to sync lookup
-    }
-    return getTargetStudioOrigin();
+    return DEFAULT_STUDIO_ORIGIN;
   }
 
   function getTargetStudioUrl() {
@@ -191,12 +169,10 @@
   // CZĘŚĆ 1: APLIKACJA JEŻYKK (auto-wykrywanie domeny i dwukierunkowy mostek)
   // =========================================================================
   if (isStudioHost) {
-    // Zapamiętaj ostatnio odwiedzony adres aplikacji na wypadek przyszłej zmiany domeny
+    // Wyczyść ewentualny stary, wygasły adres testowy z pamięci skryptu
     try {
-      if (window.location.origin && /^https?:\/\//i.test(window.location.origin)) {
-        GM_setValue(LAST_STUDIO_ORIGIN_KEY, window.location.origin);
-        gmSetAsync(LAST_STUDIO_ORIGIN_KEY, window.location.origin);
-      }
+      GM_deleteValue(LAST_STUDIO_ORIGIN_KEY);
+      gmDeleteAsync(LAST_STUDIO_ORIGIN_KEY);
       if (!window.name) {
         window.name = STUDIO_WINDOW_NAME;
       }
