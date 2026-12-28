@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jeżykk - Draft manager
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.7.1
+// @version      3.7.2
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       Jeżykk
 // @icon         https://draft.geopyra.pl/favicon.svg?v=jezykk1
@@ -38,7 +38,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.7.1';
+  var SCRIPT_VERSION = '3.7.2';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
   var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
@@ -2035,13 +2035,13 @@
       '}',
 
       '.gc-auto-bar .gc-auto-btn-primary {',
-      '  background: #94632D !important;',
-      '  border-color: #94632D !important;',
+      '  background: #15803D !important;',
+      '  border-color: #15803D !important;',
       '  color: #FFFFFF !important;',
       '}',
       '.gc-auto-bar .gc-auto-btn-primary:hover:not(:disabled) {',
-      '  background: #7A5022 !important;',
-      '  border-color: #7A5022 !important;',
+      '  background: #166534 !important;',
+      '  border-color: #166534 !important;',
       '}',
 
       '.gc-auto-bar .gc-auto-btn-studio {',
@@ -2079,12 +2079,31 @@
       '  height: 14px !important;',
       '  display: block !important;',
       '}',
+      '.gc-studio-btn-arrow {',
+      '  display: inline-flex !important;',
+      '  align-items: center !important;',
+      '  justify-content: center !important;',
+      '  width: 11px !important;',
+      '  height: 11px !important;',
+      '  flex-shrink: 0 !important;',
+      '  opacity: 0.9 !important;',
+      '  transition: transform 0.14s ease !important;',
+      '}',
+      '.gc-studio-btn-arrow svg {',
+      '  width: 11px !important;',
+      '  height: 11px !important;',
+      '  display: block !important;',
+      '}',
+      '.gc-studio-split-wrap .gc-auto-btn-studio-caret[aria-expanded="true"] .gc-studio-btn-arrow {',
+      '  transform: rotate(180deg) !important;',
+      '}',
       '.gc-studio-split-wrap .gc-auto-btn-studio-caret {',
       '  border-top-left-radius: 0 !important;',
       '  border-bottom-left-radius: 0 !important;',
       '  border-left: none !important;',
-      '  padding: 0 8px !important;',
-      '  min-width: 32px !important;',
+      '  padding: 0 7px 0 8px !important;',
+      '  gap: 3px !important;',
+      '  min-width: 38px !important;',
       '  display: inline-flex !important;',
       '  align-items: center !important;',
       '  justify-content: center !important;',
@@ -4402,6 +4421,17 @@
 
     sendToStudioBtn.appendChild(sendLabelSpan);
 
+    var STUDIO_GEAR_ICON_SVG =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<circle cx="12" cy="12" r="3"/>' +
+      '<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>' +
+      '</svg>';
+
+    var STUDIO_DROPDOWN_ARROW_SVG =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<polyline points="6 9 12 15 18 9"/>' +
+      '</svg>';
+
     var sendCaretBtn = document.createElement('button');
     sendCaretBtn.id = 'gc-send-to-studio-caret-btn';
     sendCaretBtn.type = 'button';
@@ -4411,7 +4441,13 @@
 
     var sendIconSpan = document.createElement('span');
     sendIconSpan.className = 'gc-studio-btn-icon';
+    sendIconSpan.innerHTML = STUDIO_GEAR_ICON_SVG;
     sendCaretBtn.appendChild(sendIconSpan);
+
+    var sendArrowSpan = document.createElement('span');
+    sendArrowSpan.className = 'gc-studio-btn-arrow';
+    sendArrowSpan.innerHTML = STUDIO_DROPDOWN_ARROW_SVG;
+    sendCaretBtn.appendChild(sendArrowSpan);
 
     var dropdownMenu = document.createElement('div');
     dropdownMenu.id = 'gc-send-to-studio-menu';
@@ -4427,7 +4463,6 @@
 
     function syncStudioModeUI() {
       var meta = STUDIO_MODE_META[selectedStudioMode] || STUDIO_MODE_META.fast;
-      sendIconSpan.innerHTML = meta.iconSvg;
       sendToStudioBtn.title = 'Edytuj w Jeżykk - aktywny tryb: ' + meta.shortName + '. Kliknij, aby przekazać drafty (ikona obok zmienia tryb).';
       sendCaretBtn.title = 'Aktywny tryb: ' + meta.shortName + ' - kliknij, aby zmienić (Blank / Short / Full)';
       sendCaretBtn.setAttribute('aria-label', 'Zmień tryb przekazywania treści (aktualnie: ' + meta.shortName + ')');
@@ -4637,9 +4672,9 @@
     studioBar.appendChild(splitWrap);
     studioBar.appendChild(deleteAllBtn);
 
+    bar.appendChild(postBtn);
     bar.appendChild(favBtn);
     bar.appendChild(photosBtn);
-    bar.appendChild(postBtn);
 
     panels.appendChild(studioBar);
     panels.appendChild(bar);
