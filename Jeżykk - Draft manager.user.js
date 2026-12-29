@@ -1,14 +1,12 @@
 // ==UserScript==
 // @name         Jeżykk - Draft manager
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.7.2
+// @version      3.7.3
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       Jeżykk
 // @icon         https://draft.geopyra.pl/favicon.svg?v=jezykk1
 // @updateURL    https://github.com/sernikk-gc/GC-scripts/raw/refs/heads/main/Je%C5%BCykk%20-%20Draft%20manager.user.js
 // @downloadURL  https://github.com/sernikk-gc/GC-scripts/raw/refs/heads/main/Je%C5%BCykk%20-%20Draft%20manager.user.js
-// @match        https://ais-dev-uxl3m75qxi5nxprzrawf7x-1040443276108.europe-west2.run.app/*
-// @match        https://ais-pre-uxl3m75qxi5nxprzrawf7x-1040443276108.europe-west2.run.app/*
 // @match        https://draft.geopyra.pl/*
 // @include      /^https:\/\/ais-(?:dev|pre)-[a-z0-9.-]+\.run\.app\/.*$/
 // @match        https://www.geocaching.com/account/drafts*
@@ -38,11 +36,11 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.7.2';
+  var SCRIPT_VERSION = '3.7.3';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
   var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
-  var STUDIO_HOSTS = ["ais-dev-uxl3m75qxi5nxprzrawf7x-1040443276108.europe-west2.run.app","ais-pre-uxl3m75qxi5nxprzrawf7x-1040443276108.europe-west2.run.app","draft.geopyra.pl"];
+  var STUDIO_HOSTS = ['draft.geopyra.pl'];
   var LAST_STUDIO_ORIGIN_KEY = 'jezykk_last_studio_origin_v1';
   var STUDIO_WINDOW_NAME = 'jezykk_draft_manager';
 
@@ -527,7 +525,7 @@
         if (!name) {
           var ogMeta = doc.querySelector('meta[property="og:title"]');
           if (ogMeta && ogMeta.getAttribute('content')) {
-            name = decodeHtmlText(ogMeta.getAttribute('content')).replace(/^GC[A-Z0-9]{1,8}\s+/i, '').trim();
+            name = decodeHtmlText(ogMeta.getAttribute('content')).replace(/^GC[A-Z0-9]{1,9}\s+/i, '').trim();
           }
         }
       }
@@ -537,7 +535,7 @@
           headHtml.match(/<meta\s+[^>]*content=(["'])([\s\S]*?)\1[^>]*property=(["'])og:title\3/i);
         if (ogTitleMatch) {
           var rawOg = ogTitleMatch[3] !== undefined ? ogTitleMatch[3] : ogTitleMatch[2];
-          name = decodeHtmlText(rawOg).replace(/^GC[A-Z0-9]{1,8}\s+/i, '').trim();
+          name = decodeHtmlText(rawOg).replace(/^GC[A-Z0-9]{1,9}\s+/i, '').trim();
         }
       }
       if (!name) {
@@ -859,12 +857,45 @@
       return { code: code, loggedInPage: loggedInPage, status: 'not-found' };
     }
 
-    async function fetchSingleCacheInfo(code, useSession) {
-      var normalized = String(code || '').trim().toUpperCase();
-      if (!/^GC[A-Z0-9]{1,8}$/.test(normalized)) {
-        return { code: normalized, status: 'error', message: 'Nieprawidłowy kod GC.' };
-      }
+    var CACHE_INFO_OK_TTL_MS = 30 * 60 * 1000;
+    var CACHE_INFO_NOT_FOUND_TTL_MS = 5 * 60 * 1000;
+    var CACHE_INFO_MAX_ENTRIES = 500;
+    var cacheInfoCache = new Map();
+    var cacheInfoInFlight = new Map();
 
+    function getCachedCacheInfo(cacheKey) {
+      var entry = cacheInfoCache.get(cacheKey);
+      if (!entry) return null;
+      if (Date.now() >= entry.expiresAt) {
+        cacheInfoCache.delete(cacheKey);
+        return null;
+      }
+      // Odśwież pozycję LRU (najświeższy na końcu Map)
+      cacheInfoCache.delete(cacheKey);
+      cacheInfoCache.set(cacheKey, entry);
+      return Object.assign({}, entry.value);
+    }
+
+    function setCachedCacheInfo(cacheKey, result) {
+      if (!result || (result.status !== 'ok' && result.status !== 'not-found')) {
+        return;
+      }
+      var ttl = result.status === 'ok' ? CACHE_INFO_OK_TTL_MS : CACHE_INFO_NOT_FOUND_TTL_MS;
+      if (cacheInfoCache.has(cacheKey)) {
+        cacheInfoCache.delete(cacheKey);
+      }
+      cacheInfoCache.set(cacheKey, {
+        value: Object.assign({}, result),
+        expiresAt: Date.now() + ttl
+      });
+      while (cacheInfoCache.size > CACHE_INFO_MAX_ENTRIES) {
+        var oldestKey = cacheInfoCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        cacheInfoCache.delete(oldestKey);
+      }
+    }
+
+    async function fetchSingleCacheInfoNetwork(normalized, useSession) {
       var url = 'https://www.geocaching.com/geocache/' + encodeURIComponent(normalized);
       var res = await gmRequestAsync({
         method: 'GET',
@@ -946,6 +977,44 @@
       return parsed;
     }
 
+    async function fetchSingleCacheInfo(code, useSession, options) {
+      var normalized = String(code || '').trim().toUpperCase();
+      if (!/^GC[A-Z0-9]{1,9}$/.test(normalized)) {
+        return { code: normalized, status: 'error', message: 'Nieprawidłowy kod GC.' };
+      }
+
+      var sessionFlag = Boolean(useSession);
+      var forceRefresh = Boolean(options && options.forceRefresh);
+      var cacheKey = (sessionFlag ? '1:' : '0:') + normalized;
+
+      if (!forceRefresh) {
+        var cached = getCachedCacheInfo(cacheKey);
+        if (cached) {
+          return cached;
+        }
+      }
+
+      if (cacheInfoInFlight.has(cacheKey)) {
+        return cacheInfoInFlight.get(cacheKey);
+      }
+
+      var pendingPromise = (async function () {
+        var result = await fetchSingleCacheInfoNetwork(normalized, sessionFlag);
+        setCachedCacheInfo(cacheKey, result);
+        return result;
+      })();
+
+      cacheInfoInFlight.set(cacheKey, pendingPromise);
+
+      try {
+        return await pendingPromise;
+      } finally {
+        if (cacheInfoInFlight.get(cacheKey) === pendingPromise) {
+          cacheInfoInFlight.delete(cacheKey);
+        }
+      }
+    }
+
     document.addEventListener(EVT_REQUEST, async function (ev) {
       var req = safeParse(ev.detail);
       if (!req || !req.requestId || !req.action) return;
@@ -955,7 +1024,8 @@
           var fetchPayload = req.payload || {};
           var infoResult = await fetchSingleCacheInfo(
             fetchPayload.code,
-            Boolean(fetchPayload.useSession)
+            Boolean(fetchPayload.useSession),
+            { forceRefresh: Boolean(fetchPayload.forceRefresh) }
           );
           reply(req.requestId, true, infoResult);
           return;
@@ -1714,7 +1784,7 @@
 
   function parseGcCodes(raw) {
     if (!raw || typeof raw !== 'string') return [];
-    var matches = raw.toUpperCase().match(/\bGC[A-Z0-9]{1,8}\b/g) || [];
+    var matches = raw.toUpperCase().match(/\bGC[A-Z0-9]{1,9}\b/g) || [];
     return Array.from(new Set(matches));
   }
 
@@ -1733,18 +1803,18 @@
 
   function extractGcFromUrl(urlStr) {
     if (!urlStr) return null;
-    var match = String(urlStr).match(/\/(?:live\/)?geocache\/(GC[A-Z0-9]{1,8})\b/i);
+    var match = String(urlStr).match(/\/(?:live\/)?geocache\/(GC[A-Z0-9]{1,9})(?=[_/?#]|$)/i);
     if (match) return match[1].toUpperCase();
     try {
       var u = new URL(urlStr, window.location.origin);
       var param = u.searchParams.get('gc');
-      if (param && /^GC[A-Z0-9]{1,8}$/i.test(param.trim())) {
+      if (param && /^GC[A-Z0-9]{1,9}$/i.test(param.trim())) {
         return param.trim().toUpperCase();
       }
     } catch (e) {
       // ignore
     }
-    var coordMatch = String(urlStr).match(/coord\.info\/(GC[A-Z0-9]{1,8})\b/i);
+    var coordMatch = String(urlStr).match(/coord\.info\/(GC[A-Z0-9]{1,9})(?=[_/?#]|$)/i);
     return coordMatch ? coordMatch[1].toUpperCase() : null;
   }
 
@@ -2277,7 +2347,7 @@
   function getGcCodeFromDraftItem(itemEl) {
     if (!itemEl) return null;
     var attrCode = itemEl.getAttribute('code');
-    if (attrCode && /^GC[A-Z0-9]{1,8}$/i.test(attrCode.trim())) {
+    if (attrCode && /^GC[A-Z0-9]{1,9}$/i.test(attrCode.trim())) {
       return attrCode.trim().toUpperCase();
     }
     var composeLink = queryFirst(SELECTORS.composeLink, itemEl);
@@ -2600,12 +2670,12 @@
       raw.geocacheCode ||
       raw.cacheCode ||
       (raw.geocache && (raw.geocache.referenceCode || raw.geocache.code)) ||
-      (typeof raw.referenceCode === 'string' && /^GC[A-Z0-9]{1,8}$/i.test(raw.referenceCode) ? raw.referenceCode : '') ||
-      (typeof raw.code === 'string' && /^GC[A-Z0-9]{1,8}$/i.test(raw.code) ? raw.code : '');
+      (typeof raw.referenceCode === 'string' && /^GC[A-Z0-9]{1,9}$/i.test(raw.referenceCode) ? raw.referenceCode : '') ||
+      (typeof raw.code === 'string' && /^GC[A-Z0-9]{1,9}$/i.test(raw.code) ? raw.code : '');
 
     if (!codeCandidate) return null;
     var code = String(codeCandidate).trim().toUpperCase();
-    if (!/^GC[A-Z0-9]{1,8}$/.test(code)) return null;
+    if (!/^GC[A-Z0-9]{1,9}$/.test(code)) return null;
 
     var guid = String(
       raw.guid ||
@@ -3010,7 +3080,7 @@
         if (pEl.closest('.draft-actions, .draft-meta, .draft-header')) continue;
         var pt = (pEl.innerText || pEl.textContent || '').trim();
         if (!pt) continue;
-        if (/^GC[A-Z0-9]{1,8}$/i.test(pt)) continue;
+        if (/^GC[A-Z0-9]{1,9}$/i.test(pt)) continue;
         if (/^(\d{4}-\d{2}-\d{2}|\d{1,2}[./]\d{1,2}[./]\d{4})/.test(pt) && pt.length < 30) continue;
         parts.push(pt);
       }
