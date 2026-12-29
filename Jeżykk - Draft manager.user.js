@@ -43,7 +43,7 @@
   var STUDIO_HOSTS = ['draft.geopyra.pl'];
   var LAST_STUDIO_ORIGIN_KEY = 'jezykk_last_studio_origin_v1';
   var STUDIO_WINDOW_NAME = 'jezykk_draft_manager';
-  var PUBLISH_POPUP_WINDOW_NAME = 'jezykk_gc_publish_window';
+  var PUBLISH_POPUP_WINDOW_NAME = 'jezykk_gc_publish';
 
   // Centralne wyrażenia regularne dla kodów GC (do 9 znaków po prefiksie GC)
   var GC_CODE_EXACT_RE = /^GC[A-Z0-9]{1,9}$/;
@@ -1444,36 +1444,64 @@
             safeLaunchUrl = 'https://www.geocaching.com/account/drafts';
           }
 
+          var wantsPopup = launchPayload.openInPopup === true;
           var openedMode = 'tab';
+          var popupBlocked = false;
           var openedPopup = null;
-          if (launchPayload.openInPopup && typeof window.open === 'function') {
-            try {
-              openedPopup = window.open(
-                safeLaunchUrl,
-                PUBLISH_POPUP_WINDOW_NAME,
-                'popup=yes,width=980,height=780,resizable=yes,scrollbars=yes'
-              );
-              if (openedPopup && !openedPopup.closed) {
-                openedMode = 'popup';
-                try {
-                  openedPopup.focus();
-                } catch (focusErr) {
-                  // ignore focus error
-                }
+
+          if (wantsPopup) {
+            if (typeof window.open === 'function') {
+              try {
+                openedPopup = window.open(
+                  safeLaunchUrl,
+                  PUBLISH_POPUP_WINDOW_NAME,
+                  'popup=yes,width=1180,height=860,resizable=yes,scrollbars=yes'
+                );
+              } catch (popErr) {
+                openedPopup = null;
               }
-            } catch (popErr) {
-              openedPopup = null;
+            }
+
+            if (!openedPopup || openedPopup.closed || typeof openedPopup.closed === 'undefined') {
+              popupBlocked = true;
+              openedMode = 'tab-fallback';
+            } else {
+              openedMode = 'popup';
+              try {
+                openedPopup.focus();
+              } catch (focusErr) {
+                // ignore focus error
+              }
             }
           }
 
           if (openedMode !== 'popup') {
             if (typeof GM_openInTab === 'function') {
               GM_openInTab(safeLaunchUrl, { active: true, insert: true, setParent: true });
-            } else {
+            } else if (typeof window.open === 'function') {
               window.open(safeLaunchUrl, '_blank', 'noopener');
             }
           }
-          reply(req.requestId, true, { opened: true, mode: openedMode });
+
+          if (openedMode === 'tab-fallback') {
+            var fallbackNote =
+              'Przeglądarka zablokowała osobne okno — otwarto zwykłą kartę (zezwolenie na wyskakujące okna dla draft.geopyra.pl umożliwi otwieranie osobnego okna następnym razem).';
+            var prevStatus = await readQueueStatusAsync();
+            var prevMsg = typeof prevStatus.message === 'string' ? prevStatus.message.trim() : '';
+            var combinedMsg =
+              prevMsg && prevMsg.indexOf('zablokowała osobne okno') === -1
+                ? prevMsg + ' ' + fallbackNote
+                : prevMsg || fallbackNote;
+            var fallbackStatus = writeQueueStatus({ message: combinedMsg });
+            dispatchQueueStatusEvent(fallbackStatus);
+          }
+
+          reply(req.requestId, true, {
+            launched: true,
+            opened: true,
+            mode: openedMode,
+            popupBlocked: popupBlocked
+          });
           return;
         }
 

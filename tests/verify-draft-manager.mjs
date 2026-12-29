@@ -445,14 +445,18 @@ async function main() {
   assert.equal(st1.data.state, 'deleting-old');
   assert.equal(st1.data.total, 500);
 
-  // launch w osobnym oknie (popup) vs fallback gdy popup zablokowany
+  // launch w osobnym oknie (popup) vs tab-fallback gdy popup zablokowany vs zwykła karta
   const popupLaunch = await app.sendBridge('launch', {
     url: 'https://www.geocaching.com/account/drafts',
     openInPopup: true
   });
   assert.equal(popupLaunch.ok, true);
+  assert.equal(popupLaunch.data.launched, true);
   assert.equal(popupLaunch.data.mode, 'popup');
+  assert.equal(popupLaunch.data.popupBlocked, false);
   assert.equal(app.openedPopups.length, 1);
+  assert.equal(app.openedPopups[0].name, 'jezykk_gc_publish');
+  assert.ok(app.openedPopups[0].features.includes('width=1180,height=860'));
 
   const blockedPopupApp = bootStudioInstance({
     nowRef,
@@ -466,8 +470,25 @@ async function main() {
     openInPopup: true
   });
   assert.equal(fallbackLaunch.ok, true);
-  assert.equal(fallbackLaunch.data.mode, 'tab');
+  assert.equal(fallbackLaunch.data.launched, true);
+  assert.equal(fallbackLaunch.data.mode, 'tab-fallback');
+  assert.equal(fallbackLaunch.data.popupBlocked, true);
   assert.equal(blockedPopupApp.openedTabs.length, 1);
+  const lastFallbackStatus = blockedPopupApp.queueStatusEvents[blockedPopupApp.queueStatusEvents.length - 1];
+  assert.ok(
+    lastFallbackStatus && lastFallbackStatus.message.includes('zablokowała osobne okno') && lastFallbackStatus.message.includes('draft.geopyra.pl'),
+    'Przy tab-fallback geodraft-bridge:queue-status musi zawierać informację o zablokowanym popupie'
+  );
+
+  const plainTabLaunch = await app.sendBridge('launch', {
+    url: 'https://www.geocaching.com/account/drafts',
+    openInPopup: false
+  });
+  assert.equal(plainTabLaunch.ok, true);
+  assert.equal(plainTabLaunch.data.launched, true);
+  assert.equal(plainTabLaunch.data.mode, 'tab');
+  assert.equal(plainTabLaunch.data.popupBlocked, false);
+  assert.equal(app.openedTabs.length, 1);
 
   // control-queue: pause -> resume -> skip-cooldown -> stop -> dismiss
   gmStore.set('gc_auto_post_active_v1', true);
