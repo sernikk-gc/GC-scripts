@@ -36,12 +36,17 @@ function bootStudioInstance({
   nowRef = { value: 1_700_000_000_000 },
   gmStore = new Map(),
   sessionStorage = createSessionStorageMock(),
+  allowPopup = true,
   onRequest
 } = {}) {
   const listeners = new Map();
   const responses = new Map();
   const readyEvents = [];
+  const queueStatusEvents = [];
   const networkCalls = [];
+  const openedTabs = [];
+  const openedPopups = [];
+  const valueChangeListeners = new Map();
 
   class MockCustomEvent {
     constructor(type, init) {
@@ -59,6 +64,8 @@ function bootStudioInstance({
     dispatchEvent(ev) {
       if (ev.type === 'geodraft-bridge:ready') {
         readyEvents.push(JSON.parse(ev.detail));
+      } else if (ev.type === 'geodraft-bridge:queue-status') {
+        queueStatusEvents.push(JSON.parse(ev.detail));
       } else if (ev.type === 'geodraft-bridge:response') {
         const parsed = JSON.parse(ev.detail);
         const resolver = responses.get(parsed.requestId);
@@ -80,6 +87,11 @@ function bootStudioInstance({
     },
     name: '',
     sessionStorage,
+    open(url, name, features) {
+      openedPopups.push({ url, name, features });
+      if (!allowPopup) return null;
+      return { closed: false, focus() {} };
+    },
     addEventListener() {}
   };
 
@@ -94,6 +106,11 @@ function bootStudioInstance({
     static parse(str) {
       return RealDate.parse(str);
     }
+  }
+
+  function emitValueChange(key, oldVal, newVal) {
+    const fns = valueChangeListeners.get(key) || [];
+    for (const fn of fns) fn(key, oldVal, newVal, true);
   }
 
   const sandbox = {
@@ -123,9 +140,18 @@ function bootStudioInstance({
     window: windowMock,
     unsafeWindow: windowMock,
     GM_getValue: (k, fb) => (gmStore.has(k) ? gmStore.get(k) : fb),
-    GM_setValue: (k, v) => gmStore.set(k, v),
+    GM_setValue: (k, v) => {
+      const oldVal = gmStore.get(k);
+      gmStore.set(k, v);
+      emitValueChange(k, oldVal, v);
+    },
     GM_deleteValue: (k) => gmStore.delete(k),
     GM_listValues: () => Array.from(gmStore.keys()),
+    GM_openInTab: (url, opts) => openedTabs.push({ url, opts }),
+    GM_addValueChangeListener: (key, fn) => {
+      if (!valueChangeListeners.has(key)) valueChangeListeners.set(key, []);
+      valueChangeListeners.get(key).push(fn);
+    },
     GM_xmlhttpRequest: (opts) => {
       networkCalls.push(opts);
       onRequest(opts);
@@ -153,7 +179,10 @@ function bootStudioInstance({
     gmStore,
     sessionStorage,
     readyEvents,
+    queueStatusEvents,
     networkCalls,
+    openedTabs,
+    openedPopups,
     sendBridge,
     MockCustomEvent
   };
@@ -388,6 +417,365 @@ async function main() {
   assert.equal(app.networkCalls.length, callsBeforeLru + 501, 'Odświeżony GCLRU0 musi przetrwać LRU');
   await app.sendBridge('fetch-cache-info', { code: 'GCLRU1', useSession: false });
   assert.equal(app.networkCalls.length, callsBeforeLru + 502, 'Najstarszy GCLRU1 musi zostać usunięty przez LRU');
+
+  // 12. Protokół v4.0: capabilities, push-manifest z replaceExistingDrafts/queueOptions, popup launch, queue-status i control-queue
+  const latestReady = app.readyEvents[app.readyEvents.length - 1];
+  for (const cap of ['replace-drafts', 'popup-launch', 'queue-status', 'queue-control', 'marathon-mode']) {
+    assert.ok(latestReady.capabilities.includes(cap), `Brak capability v4.0: ${cap}`);
+  }
+
+  const pushRes = await app.sendBridge('push-manifest', {
+    bundleId: 'bundle-v4-test',
+    fileName: 'geocache_visits.txt',
+    draftCount: 500,
+    visitsText: 'GC123456789,2026-12-29T10:00Z,Found it,"Test 500"',
+    favoriteCodes: ['GC123456789'],
+    replaceExistingDrafts: true,
+    queueOptions: { skipFailedItems: true, cooldownEvery: 40, cooldownSeconds: 40 }
+  });
+  assert.equal(pushRes.ok, true);
+  assert.equal(gmStore.get('geodraft_bridge_replace_deleted_v1'), '');
+  const savedOpts = JSON.parse(gmStore.get('gc_auto_post_options_v1'));
+  assert.equal(savedOpts.skipFailedItems, true);
+  assert.equal(savedOpts.cooldownEvery, 40);
+  assert.equal(savedOpts.cooldownSeconds, 40);
+
+  const st1 = await app.sendBridge('get-queue-status', {});
+  assert.equal(st1.ok, true);
+  assert.equal(st1.data.state, 'deleting-old');
+  assert.equal(st1.data.total, 500);
+
+  // launch w osobnym oknie (popup) vs fallback gdy popup zablokowany
+  const popupLaunch = await app.sendBridge('launch', {
+    url: 'https://www.geocaching.com/account/drafts',
+    openInPopup: true
+  });
+  assert.equal(popupLaunch.ok, true);
+  assert.equal(popupLaunch.data.mode, 'popup');
+  assert.equal(app.openedPopups.length, 1);
+
+  const blockedPopupApp = bootStudioInstance({
+    nowRef,
+    gmStore,
+    sessionStorage: sharedSessionStorage,
+    allowPopup: false,
+    onRequest: (opts) => nextHandler(opts)
+  });
+  const fallbackLaunch = await blockedPopupApp.sendBridge('launch', {
+    url: 'https://www.geocaching.com/account/drafts',
+    openInPopup: true
+  });
+  assert.equal(fallbackLaunch.ok, true);
+  assert.equal(fallbackLaunch.data.mode, 'tab');
+  assert.equal(blockedPopupApp.openedTabs.length, 1);
+
+  // control-queue: pause -> resume -> skip-cooldown -> stop -> dismiss
+  gmStore.set('gc_auto_post_active_v1', true);
+  gmStore.set(
+    'geodraft_bridge_queue_status_v1',
+    JSON.stringify({ state: 'running', total: 500, completed: 40, failed: 0, updatedAt: nowRef.value })
+  );
+  const pauseRes = await app.sendBridge('control-queue', { command: 'pause' });
+  assert.equal(pauseRes.ok, true);
+  assert.equal(pauseRes.data.status.state, 'paused');
+  assert.equal(gmStore.get('gc_auto_post_paused_v1'), true);
+
+  const resumeRes = await app.sendBridge('control-queue', { command: 'resume' });
+  assert.equal(resumeRes.data.status.state, 'running');
+  assert.equal(gmStore.get('gc_auto_post_paused_v1'), false);
+
+  gmStore.set(
+    'geodraft_bridge_queue_status_v1',
+    JSON.stringify({ state: 'cooldown', total: 500, completed: 40, failed: 0, cooldownUntil: nowRef.value + 40000, updatedAt: nowRef.value })
+  );
+  const skipCdRes = await app.sendBridge('control-queue', { command: 'skip-cooldown' });
+  assert.equal(skipCdRes.data.status.state, 'running');
+  assert.equal(gmStore.get('gc_auto_post_cooldown_until_v1'), 0);
+
+  const stopRes = await app.sendBridge('control-queue', { command: 'stop' });
+  assert.equal(stopRes.data.status.state, 'idle');
+  assert.equal(gmStore.get('gc_auto_post_active_v1'), false);
+
+  // 13. Wariant 1A na /account/drafts: usuwanie starych draftów (modal -> "Your drafts have been deleted." + .drafts-empty -> auto-upload)
+  const gcStore = new Map();
+  const manifestV4 = {
+    bundleId: 'b-replace-1',
+    fileName: 'geocache_visits.txt',
+    draftCount: 2,
+    visitsText: 'GC123456789,2026-12-29T10:00Z,Found it,"Hi"',
+    favoriteCodes: [],
+    replaceExistingDrafts: true
+  };
+  gcStore.set('geodraft_bridge_manifest_v1', JSON.stringify(manifestV4));
+
+  let modalVisible = false;
+  let draftsCleared = false;
+  let uploadedFiles = null;
+  let alertText = '';
+  let deleteAllClicked = false;
+  let confirmClicked = false;
+
+  function makeEl() {
+    return {
+      style: {},
+      dataset: {},
+      children: [],
+      className: '',
+      textContent: '',
+      innerHTML: '',
+      setAttribute() {},
+      getAttribute() { return null; },
+      removeAttribute() {},
+      appendChild(c) { this.children.push(c); return c; },
+      insertBefore(c) { this.children.push(c); return c; },
+      remove() {},
+      addEventListener() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      closest: () => null,
+      contains: () => false,
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false }
+    };
+  }
+
+  const nativeDeleteBtn = Object.assign(makeEl(), {
+    disabled: false,
+    click() {
+      deleteAllClicked = true;
+      modalVisible = true;
+    }
+  });
+
+  const confirmDeleteBtn = Object.assign(makeEl(), {
+    disabled: false,
+    className: 'btn btn-danger',
+    textContent: 'Yes, delete 16 drafts',
+    click() {
+      confirmClicked = true;
+      modalVisible = false;
+      draftsCleared = true;
+      alertText = 'Your drafts have been deleted.';
+    }
+  });
+
+  const cancelBtn = Object.assign(makeEl(), {
+    disabled: false,
+    className: 'btn btn-link',
+    textContent: 'Cancel'
+  });
+
+  const modalDialog = Object.assign(makeEl(), {
+    querySelectorAll(sel) {
+      return sel === 'button' ? [cancelBtn, confirmDeleteBtn] : [];
+    }
+  });
+
+  const fileInput = Object.assign(makeEl(), {
+    type: 'file',
+    id: 'fileUpload',
+    className: 'csv-upload visuallyhidden',
+    accept: '.txt',
+    files: null,
+    dispatchEvent(ev) {
+      if (ev.type === 'change') {
+        uploadedFiles = fileInput.files;
+        setTimeout(() => {
+          alertText = '2 drafts uploaded successfully.';
+        }, 20);
+      }
+    }
+  });
+
+  const gcDoc = {
+    readyState: 'complete',
+    hidden: false,
+    title: 'Drafts',
+    head: makeEl(),
+    body: makeEl(),
+    documentElement: makeEl(),
+    createElement: () => makeEl(),
+    createElementNS: () => makeEl(),
+    createTextNode: (t) => ({ textContent: t }),
+    getElementById(id) {
+      if (id === 'alertContainer') return { innerText: alertText, textContent: alertText };
+      if (id === 'draftsHub') return makeEl();
+      return null;
+    },
+    querySelector(sel) {
+      if (sel.includes('#fileUpload') || sel.includes('csv-upload')) return fileInput;
+      if (sel === '#draftList') return makeEl();
+      if (sel.includes('drafts-empty')) return draftsCleared ? makeEl() : null;
+      if (sel.includes('Delete All - Drafts') || sel.includes('.btn-delete')) return draftsCleared ? null : nativeDeleteBtn;
+      if (sel.includes('.alert-success')) return alertText ? makeEl() : null;
+      if (sel.includes('.alert-danger')) return null;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('draft-item') || sel === 'li.draft-item') return draftsCleared ? [] : [makeEl(), makeEl()];
+      if (sel.includes('modal-confirm')) return modalVisible ? [modalDialog] : [];
+      return [];
+    },
+    addEventListener() {},
+    dispatchEvent() {}
+  };
+
+  class MockDataTransfer {
+    constructor() {
+      const items = [];
+      this.files = items;
+      this.items = { add: (f) => items.push(f) };
+    }
+  }
+  class MockFile {
+    constructor(parts, name, opts) {
+      this.parts = parts;
+      this.name = name;
+      this.type = opts && opts.type;
+    }
+  }
+  class MockEvent {
+    constructor(type) { this.type = type; }
+  }
+
+  const gcWin = {
+    location: {
+      hostname: 'www.geocaching.com',
+      origin: 'https://www.geocaching.com',
+      pathname: '/account/drafts',
+      href: 'https://www.geocaching.com/account/drafts',
+      search: '',
+      hash: '',
+      assign() {}
+    },
+    File: MockFile,
+    Blob: MockFile,
+    DataTransfer: MockDataTransfer,
+    Event: MockEvent,
+    HTMLInputElement: { prototype: {} },
+    addEventListener() {},
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    MutationObserver: class { observe() {} disconnect() {} }
+  };
+
+  vm.runInNewContext(scriptSource, {
+    console, URL, Map, Set, Promise, JSON, Object, Array, String, Number, Boolean, RegExp, Error, Math,
+    isFinite, parseInt, encodeURIComponent, decodeURIComponent, Date,
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    File: MockFile, Blob: MockFile, DataTransfer: MockDataTransfer, Event: MockEvent,
+    HTMLInputElement: { prototype: {} },
+    MutationObserver: gcWin.MutationObserver,
+    CustomEvent: app.MockCustomEvent,
+    document: gcDoc,
+    window: gcWin,
+    location: gcWin.location,
+    unsafeWindow: gcWin,
+    navigator: { userAgent: 'Mozilla/5.0', onLine: true },
+    GM_getValue: (k, fb) => (gcStore.has(k) ? gcStore.get(k) : fb),
+    GM_setValue: (k, v) => gcStore.set(k, v),
+    GM_deleteValue: (k) => gcStore.delete(k),
+    GM_listValues: () => Array.from(gcStore.keys()),
+    GM_openInTab() {}
+  });
+
+  // Poczekaj na zakończenie sekwencji delete -> settle -> auto-upload
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && gcStore.get('geodraft_bridge_visits_injected_v1') !== 'b-replace-1') {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.equal(deleteAllClicked, true, 'Skrypt powinien kliknąć Delete All');
+  assert.equal(confirmClicked, true, 'Skrypt powinien potwierdzić modal Yes, delete N drafts');
+  assert.equal(gcStore.get('geodraft_bridge_replace_deleted_v1'), 'b-replace-1');
+  assert.equal(gcStore.get('geodraft_bridge_visits_injected_v1'), 'b-replace-1', 'Po usunięciu starych draftów paczka musi zostać automatycznie wgrana');
+  assert.ok(uploadedFiles && uploadedFiles.length === 1, 'Plik geocache_visits.txt musi zostać przekazany do #fileUpload');
+  const readyDeadline = Date.now() + 2000;
+  while (Date.now() < readyDeadline) {
+    const st = JSON.parse(gcStore.get('geodraft_bridge_queue_status_v1') || '{}');
+    if (st.state === 'ready-to-publish') break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const finalStatus = JSON.parse(gcStore.get('geodraft_bridge_queue_status_v1'));
+  assert.equal(finalStatus.state, 'ready-to-publish', 'Po wgraniu status kolejki powinien przejść w ready-to-publish');
+
+  // 14. Wariant 1A po przeładowaniu strony GC (belka "Your drafts have been deleted." + .drafts-empty + zapisany REPLACE_DELETED_BUNDLE_KEY)
+  const gcStoreReload = new Map();
+  gcStoreReload.set(
+    'geodraft_bridge_manifest_v1',
+    JSON.stringify({
+      bundleId: 'b-replace-reload',
+      fileName: 'geocache_visits.txt',
+      draftCount: 5,
+      visitsText: 'GC123456789,2026-12-29T10:00Z,Found it,"After reload"',
+      favoriteCodes: [],
+      replaceExistingDrafts: true
+    })
+  );
+  gcStoreReload.set('geodraft_bridge_replace_deleted_v1', 'b-replace-reload');
+  let reloadAlertText = 'Your drafts have been deleted.';
+  let reloadUploaded = null;
+  const reloadFileInput = Object.assign(makeEl(), {
+    type: 'file',
+    id: 'fileUpload',
+    className: 'csv-upload visuallyhidden',
+    accept: '.txt',
+    files: null,
+    dispatchEvent(ev) {
+      if (ev.type === 'change') {
+        reloadUploaded = reloadFileInput.files;
+        setTimeout(() => {
+          reloadAlertText = '5 drafts uploaded.';
+        }, 20);
+      }
+    }
+  });
+  const reloadDoc = Object.assign({}, gcDoc, {
+    getElementById(id) {
+      if (id === 'alertContainer') return { innerText: reloadAlertText, textContent: reloadAlertText };
+      if (id === 'draftsHub') return makeEl();
+      return null;
+    },
+    querySelector(sel) {
+      if (sel.includes('#fileUpload') || sel.includes('csv-upload')) return reloadFileInput;
+      if (sel === '#draftList') return makeEl();
+      if (sel.includes('drafts-empty')) return makeEl();
+      if (sel.includes('Delete All - Drafts') || sel.includes('.btn-delete')) return null;
+      if (sel.includes('.alert-success')) return makeEl();
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    }
+  });
+
+  vm.runInNewContext(scriptSource, {
+    console, URL, Map, Set, Promise, JSON, Object, Array, String, Number, Boolean, RegExp, Error, Math,
+    isFinite, parseInt, encodeURIComponent, decodeURIComponent, Date,
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    File: MockFile, Blob: MockFile, DataTransfer: MockDataTransfer, Event: MockEvent,
+    HTMLInputElement: { prototype: {} },
+    MutationObserver: gcWin.MutationObserver,
+    CustomEvent: app.MockCustomEvent,
+    document: reloadDoc,
+    window: gcWin,
+    location: gcWin.location,
+    unsafeWindow: gcWin,
+    navigator: { userAgent: 'Mozilla/5.0', onLine: true },
+    GM_getValue: (k, fb) => (gcStoreReload.has(k) ? gcStoreReload.get(k) : fb),
+    GM_setValue: (k, v) => gcStoreReload.set(k, v),
+    GM_deleteValue: (k) => gcStoreReload.delete(k),
+    GM_listValues: () => Array.from(gcStoreReload.keys()),
+    GM_openInTab() {}
+  });
+
+  const reloadDeadline = Date.now() + 3000;
+  while (Date.now() < reloadDeadline) {
+    const st = JSON.parse(gcStoreReload.get('geodraft_bridge_queue_status_v1') || '{}');
+    if (st.state === 'ready-to-publish') break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(reloadUploaded && reloadUploaded.length === 1, 'Po przeładowaniu po usunięciu paczka musi zostać wgrana');
+  const reloadFinal = JSON.parse(gcStoreReload.get('geodraft_bridge_queue_status_v1'));
+  assert.equal(reloadFinal.state, 'ready-to-publish');
+  assert.ok(reloadFinal.message.includes('5 drafts uploaded.'), 'Komunikat po wgraniu nie może zostać pomylony z belką "Your drafts have been deleted."');
 
   console.log(`OK — wszystkie testy przeszły (wersja ${headerVersion}).`);
 }

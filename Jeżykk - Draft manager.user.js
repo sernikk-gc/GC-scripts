@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jeżykk - Draft manager
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.7.4
+// @version      4.0.0
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       Jeżykk
 // @icon         https://draft.geopyra.pl/favicon.svg?v=jezykk1
@@ -36,13 +36,14 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.7.4';
+  var SCRIPT_VERSION = '4.0.0';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
   var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
   var STUDIO_HOSTS = ['draft.geopyra.pl'];
   var LAST_STUDIO_ORIGIN_KEY = 'jezykk_last_studio_origin_v1';
   var STUDIO_WINDOW_NAME = 'jezykk_draft_manager';
+  var PUBLISH_POPUP_WINDOW_NAME = 'jezykk_gc_publish_window';
 
   // Centralne wyrażenia regularne dla kodów GC (do 9 znaków po prefiksie GC)
   var GC_CODE_EXACT_RE = /^GC[A-Z0-9]{1,9}$/;
@@ -52,12 +53,29 @@
   var GC_URL_GEOCACHE_RE = /\/(?:live\/)?geocache\/(GC[A-Z0-9]{1,9})(?=[_/?#]|$)/i;
   var GC_URL_COORD_INFO_RE = /coord\.info\/(GC[A-Z0-9]{1,9})(?=[_/?#]|$)/i;
 
-  // Klucze kolejki i Favów (kompatybilne z GC-scripts v2.x)
+  // Klucze kolejki i Favów (kompatybilne z GC-scripts v2.x+)
   var QUEUE_KEY = 'gc_auto_post_queue_v1';
   var FAILED_KEY = 'gc_auto_post_failed_v1';
   var ACTIVE_KEY = 'gc_auto_post_active_v1';
   var ACTIVE_STEP_URL_KEY = 'gc_auto_post_active_step_url_v1';
   var LAST_ADVANCE_AT_KEY = 'gc_auto_post_last_advance_at_v1';
+
+  // Klucze Trybu Maraton 500+ i zdalnego statusu/sterowania (v4.0)
+  var QUEUE_PAUSED_KEY = 'gc_auto_post_paused_v1';
+  var QUEUE_TOTAL_KEY = 'gc_auto_post_total_v1';
+  var QUEUE_COMPLETED_KEY = 'gc_auto_post_completed_v1';
+  var QUEUE_CONSECUTIVE_ERRORS_KEY = 'gc_auto_post_consecutive_errors_v1';
+  var QUEUE_COOLDOWN_UNTIL_KEY = 'gc_auto_post_cooldown_until_v1';
+  var QUEUE_OPTIONS_KEY = 'gc_auto_post_options_v1';
+  var QUEUE_STATUS_KEY = 'geodraft_bridge_queue_status_v1';
+  var QUEUE_CONTROL_KEY = 'geodraft_bridge_queue_control_v1';
+  var REPLACE_DELETED_BUNDLE_KEY = 'geodraft_bridge_replace_deleted_v1';
+
+  var DEFAULT_QUEUE_OPTIONS = {
+    skipFailedItems: true,
+    cooldownEvery: 40,
+    cooldownSeconds: 40
+  };
 
   var FAVS_KEY = 'gc_auto_post_favs_v1';
   var FAV_AWARDED_KEY = 'gc_auto_post_fav_awarded_v1';
@@ -81,6 +99,7 @@
   var EVT_REQUEST = 'geodraft-bridge:request';
   var EVT_RESPONSE = 'geodraft-bridge:response';
   var EVT_INCOMING_DRAFTS = 'geodraft-bridge:incoming-drafts';
+  var EVT_QUEUE_STATUS = 'geodraft-bridge:queue-status';
 
   function isAllowedStudioHost(hostname) {
     var h = String(hostname || '').toLowerCase();
@@ -171,6 +190,82 @@
     }
   }
 
+  function normalizeQueueOptions(raw) {
+    var src = raw && typeof raw === 'object' ? raw : {};
+    var skipFailed =
+      typeof src.skipFailedItems === 'boolean'
+        ? src.skipFailedItems
+        : DEFAULT_QUEUE_OPTIONS.skipFailedItems;
+    var everyNum = Number(src.cooldownEvery);
+    var cooldownEvery =
+      isFinite(everyNum) && everyNum >= 0
+        ? Math.min(500, Math.floor(everyNum))
+        : DEFAULT_QUEUE_OPTIONS.cooldownEvery;
+    var secNum = Number(src.cooldownSeconds);
+    var cooldownSeconds =
+      isFinite(secNum) && secNum >= 0
+        ? Math.min(300, Math.floor(secNum))
+        : DEFAULT_QUEUE_OPTIONS.cooldownSeconds;
+    return {
+      skipFailedItems: skipFailed,
+      cooldownEvery: cooldownEvery,
+      cooldownSeconds: cooldownSeconds
+    };
+  }
+
+  function buildIdleQueueStatus() {
+    return {
+      state: 'idle',
+      total: 0,
+      completed: 0,
+      failed: 0,
+      failedItems: [],
+      updatedAt: Date.now()
+    };
+  }
+
+  function readQueueStatusSync() {
+    try {
+      var parsed = safeParse(GM_getValue(QUEUE_STATUS_KEY, ''));
+      if (parsed && typeof parsed === 'object' && typeof parsed.state === 'string') {
+        return parsed;
+      }
+    } catch (e) {
+      // ignore
+    }
+    return buildIdleQueueStatus();
+  }
+
+  async function readQueueStatusAsync() {
+    try {
+      var parsed = safeParse(await gmGetAsync(QUEUE_STATUS_KEY, ''));
+      if (parsed && typeof parsed === 'object' && typeof parsed.state === 'string') {
+        return parsed;
+      }
+    } catch (e) {
+      // ignore
+    }
+    return buildIdleQueueStatus();
+  }
+
+  function writeQueueStatus(patch) {
+    var base = readQueueStatusSync();
+    var next = Object.assign({}, base, patch || {}, { updatedAt: Date.now() });
+    if (!Array.isArray(next.failedItems)) next.failedItems = [];
+    var serialized = JSON.stringify(next);
+    try {
+      GM_setValue(QUEUE_STATUS_KEY, serialized);
+    } catch (e) {
+      // ignore sync fallback error
+    }
+    try {
+      gmSetAsync(QUEUE_STATUS_KEY, serialized);
+    } catch (e2) {
+      // ignore async fallback error
+    }
+    return next;
+  }
+
   // =========================================================================
   // CZĘŚĆ 1: APLIKACJA JEŻYKK (auto-wykrywanie domeny i dwukierunkowy mostek)
   // =========================================================================
@@ -210,11 +305,40 @@
               'photos',
               'auto-post-queue',
               'gc-to-studio',
-              'cache-info'
+              'cache-info',
+              'replace-drafts',
+              'popup-launch',
+              'queue-status',
+              'queue-control',
+              'marathon-mode'
             ]
           })
         })
       );
+    };
+
+    var dispatchQueueStatusEvent = function (statusObj) {
+      if (!statusObj || typeof statusObj !== 'object') return;
+      try {
+        document.dispatchEvent(
+          new CustomEvent(EVT_QUEUE_STATUS, {
+            detail: JSON.stringify(statusObj)
+          })
+        );
+      } catch (e) {
+        // ignore dispatch errors
+      }
+    };
+
+    var notifyQueueStatusIfPresent = async function () {
+      try {
+        var st = await readQueueStatusAsync();
+        if (st && st.state && st.state !== 'idle') {
+          dispatchQueueStatusEvent(st);
+        }
+      } catch (e) {
+        // ignore
+      }
     };
 
     var notifyIncomingDraftsIfPending = async function () {
@@ -245,15 +369,18 @@
     document.addEventListener(EVT_PING, function () {
       announceReady();
       notifyIncomingDraftsIfPending();
+      notifyQueueStatusIfPresent();
     });
 
     window.addEventListener('focus', function () {
       notifyIncomingDraftsIfPending();
+      notifyQueueStatusIfPresent();
     });
 
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden) {
         notifyIncomingDraftsIfPending();
+        notifyQueueStatusIfPresent();
       }
     });
 
@@ -272,6 +399,16 @@
           }
         });
       } catch (e) {
+        // ignore listener errors
+      }
+      try {
+        GM_addValueChangeListener(QUEUE_STATUS_KEY, function (_name, _oldVal, newVal) {
+          var parsedStatus = safeParse(newVal);
+          if (parsedStatus && typeof parsedStatus.state === 'string') {
+            dispatchQueueStatusEvent(parsedStatus);
+          }
+        });
+      } catch (e2) {
         // ignore listener errors
       }
     }
@@ -1239,9 +1376,19 @@
             });
           });
 
+          var normalizedQueueOpts = normalizeQueueOptions(manifest.queueOptions);
+
           await gmSetAsync(MANIFEST_KEY, JSON.stringify(manifest));
           await gmSetAsync(PHOTO_DONE_CODES_KEY, JSON.stringify([]));
           await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
+          await gmSetAsync(REPLACE_DELETED_BUNDLE_KEY, '');
+          await gmSetAsync(QUEUE_OPTIONS_KEY, JSON.stringify(normalizedQueueOpts));
+          try {
+            GM_setValue(REPLACE_DELETED_BUNDLE_KEY, '');
+            GM_setValue(QUEUE_OPTIONS_KEY, JSON.stringify(normalizedQueueOpts));
+          } catch (e) {
+            // ignore sync fallback error
+          }
 
           // Automatyczna synchronizacja listy Favów do kolejki GC-scripts
           var syncedFavs = Array.isArray(manifest.favoriteCodes) ? manifest.favoriteCodes : [];
@@ -1257,13 +1404,32 @@
           await gmSetAsync(PHOTO_UPLOADED_KEY, []);
           await gmSetAsync(PHOTO_FAILED_KEY, []);
 
+          var initialState = manifest.replaceExistingDrafts ? 'deleting-old' : 'uploading';
+          var initialStatus = writeQueueStatus({
+            state: initialState,
+            bundleId: manifest.bundleId || '',
+            total: Number(manifest.draftCount) || 0,
+            completed: 0,
+            failed: 0,
+            failedItems: [],
+            currentCode: '',
+            cooldownUntil: 0,
+            etaSeconds: 0,
+            message: manifest.replaceExistingDrafts
+              ? 'Oczekiwanie na stronę Geocaching.com — usunięcie starych draftów i wgranie paczki…'
+              : 'Oczekiwanie na stronę Geocaching.com — wgrywanie paczki…',
+            lastError: null
+          });
+          dispatchQueueStatusEvent(initialStatus);
+
           await cleanupOldPhotos(activeKeys);
           reply(req.requestId, true, { bundleId: manifest.bundleId, favCount: syncedFavs.length });
           return;
         }
 
         if (req.action === 'launch') {
-          var rawLaunchUrl = (req.payload && typeof req.payload.url === 'string' && req.payload.url) || 'https://www.geocaching.com/account/drafts';
+          var launchPayload = req.payload || {};
+          var rawLaunchUrl = (typeof launchPayload.url === 'string' && launchPayload.url) || 'https://www.geocaching.com/account/drafts';
           var safeLaunchUrl = 'https://www.geocaching.com/account/drafts';
           try {
             var parsedLaunch = new URL(rawLaunchUrl);
@@ -1277,12 +1443,113 @@
           } catch (e) {
             safeLaunchUrl = 'https://www.geocaching.com/account/drafts';
           }
-          if (typeof GM_openInTab === 'function') {
-            GM_openInTab(safeLaunchUrl, { active: true, insert: true, setParent: true });
-          } else {
-            window.open(safeLaunchUrl, '_blank', 'noopener');
+
+          var openedMode = 'tab';
+          var openedPopup = null;
+          if (launchPayload.openInPopup && typeof window.open === 'function') {
+            try {
+              openedPopup = window.open(
+                safeLaunchUrl,
+                PUBLISH_POPUP_WINDOW_NAME,
+                'popup=yes,width=980,height=780,resizable=yes,scrollbars=yes'
+              );
+              if (openedPopup && !openedPopup.closed) {
+                openedMode = 'popup';
+                try {
+                  openedPopup.focus();
+                } catch (focusErr) {
+                  // ignore focus error
+                }
+              }
+            } catch (popErr) {
+              openedPopup = null;
+            }
           }
-          reply(req.requestId, true, { opened: true });
+
+          if (openedMode !== 'popup') {
+            if (typeof GM_openInTab === 'function') {
+              GM_openInTab(safeLaunchUrl, { active: true, insert: true, setParent: true });
+            } else {
+              window.open(safeLaunchUrl, '_blank', 'noopener');
+            }
+          }
+          reply(req.requestId, true, { opened: true, mode: openedMode });
+          return;
+        }
+
+        if (req.action === 'get-queue-status') {
+          var currentQueueStatus = await readQueueStatusAsync();
+          reply(req.requestId, true, currentQueueStatus);
+          return;
+        }
+
+        if (req.action === 'control-queue') {
+          var cmd = req.payload && typeof req.payload.command === 'string' ? req.payload.command.trim() : '';
+          var validCommands = ['pause', 'resume', 'stop', 'skip-cooldown', 'dismiss'];
+          if (validCommands.indexOf(cmd) === -1) {
+            throw new Error('Nieprawidłowa komenda sterowania kolejką: ' + cmd);
+          }
+
+          var updatedStatus = await readQueueStatusAsync();
+          if (cmd === 'pause') {
+            await gmSetAsync(QUEUE_PAUSED_KEY, true);
+            try { GM_setValue(QUEUE_PAUSED_KEY, true); } catch (e) {}
+            if (updatedStatus.state === 'running' || updatedStatus.state === 'cooldown') {
+              updatedStatus = writeQueueStatus({
+                state: 'paused',
+                message: 'Kolejka wstrzymana z aplikacji Jeżykk.'
+              });
+            }
+          } else if (cmd === 'resume') {
+            await gmSetAsync(QUEUE_PAUSED_KEY, false);
+            await gmSetAsync(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+            try {
+              GM_setValue(QUEUE_PAUSED_KEY, false);
+              GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+            } catch (e) {}
+            if (updatedStatus.state === 'paused') {
+              updatedStatus = writeQueueStatus({
+                state: 'running',
+                lastError: null,
+                message: 'Wznawianie publikacji…'
+              });
+            }
+          } else if (cmd === 'skip-cooldown') {
+            await gmSetAsync(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+            try { GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0); } catch (e) {}
+            if (updatedStatus.state === 'cooldown') {
+              updatedStatus = writeQueueStatus({
+                state: 'running',
+                cooldownUntil: 0,
+                message: 'Pominięto przerwę anty-limitową.'
+              });
+            }
+          } else if (cmd === 'stop') {
+            await gmSetAsync(ACTIVE_KEY, false);
+            await gmSetAsync(QUEUE_PAUSED_KEY, false);
+            await gmSetAsync(ACTIVE_STEP_URL_KEY, '');
+            await gmSetAsync(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+            try {
+              GM_setValue(ACTIVE_KEY, false);
+              GM_setValue(QUEUE_PAUSED_KEY, false);
+              GM_setValue(ACTIVE_STEP_URL_KEY, '');
+              GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+            } catch (e) {}
+            updatedStatus = writeQueueStatus({
+              state: 'idle',
+              cooldownUntil: 0,
+              etaSeconds: 0,
+              message: 'Kolejka zatrzymana z aplikacji Jeżykk.'
+            });
+          } else if (cmd === 'dismiss') {
+            updatedStatus = writeQueueStatus(buildIdleQueueStatus());
+          }
+
+          var controlPayload = JSON.stringify({ command: cmd, at: Date.now() });
+          await gmSetAsync(QUEUE_CONTROL_KEY, controlPayload);
+          try { GM_setValue(QUEUE_CONTROL_KEY, controlPayload); } catch (e) {}
+          dispatchQueueStatusEvent(updatedStatus);
+          reply(req.requestId, true, { command: cmd, status: updatedStatus });
           return;
         }
 
@@ -1290,6 +1557,8 @@
           await gmDeleteAsync(MANIFEST_KEY);
           await gmDeleteAsync(PHOTO_DONE_CODES_KEY);
           await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
+          await gmSetAsync(REPLACE_DELETED_BUNDLE_KEY, '');
+          await gmSetAsync(QUEUE_OPTIONS_KEY, JSON.stringify(DEFAULT_QUEUE_OPTIONS));
           await gmSetAsync(FAVS_KEY, []);
           await gmSetAsync(FAV_AWARDED_KEY, []);
           await gmSetAsync(FAV_FAILED_KEY, []);
@@ -1298,6 +1567,8 @@
           await gmSetAsync(PHOTO_FAILED_KEY, []);
           await cleanupOldPhotos(new Set());
           clearCacheInfoStore();
+          var clearedStatus = writeQueueStatus(buildIdleQueueStatus());
+          dispatchQueueStatusEvent(clearedStatus);
           reply(req.requestId, true, { cleared: true });
           return;
         }
@@ -1568,6 +1839,8 @@
     await gmDeleteAsync(MANIFEST_KEY);
     await gmDeleteAsync(PHOTO_DONE_CODES_KEY);
     await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
+    await gmSetAsync(REPLACE_DELETED_BUNDLE_KEY, '');
+    try { GM_setValue(REPLACE_DELETED_BUNDLE_KEY, ''); } catch (e) {}
     await gmSetAsync(FAVS_KEY, []);
     await gmSetAsync(FAV_AWARDED_KEY, []);
     await gmSetAsync(FAV_FAILED_KEY, []);
@@ -1837,7 +2110,8 @@
     }
 
     // Geocaching.com na /account/drafts automatycznie wysyla plik AJAX-em po zdarzeniu change na #fileUpload
-    var feedback = await waitForDraftsUploadFeedback(prevDraftCount, prevAlertText, 9000);
+    var feedbackTimeoutMs = Math.max(12000, Math.min(35000, (Number(manifest.draftCount) || 0) * 65));
+    var feedback = await waitForDraftsUploadFeedback(prevDraftCount, prevAlertText, feedbackTimeoutMs);
 
     return {
       ok: true,
@@ -2086,6 +2360,80 @@
     }
   }
 
+  var initialDocumentTitle = typeof document !== 'undefined' ? document.title : '';
+
+  function getActiveQueueOptions() {
+    var raw = GM_getValue(QUEUE_OPTIONS_KEY, '');
+    return normalizeQueueOptions(safeParse(raw));
+  }
+
+  function getFailedItemsForStatus() {
+    var rawFailed = GM_getValue(FAILED_KEY, []);
+    if (!Array.isArray(rawFailed)) return [];
+    return rawFailed.map(function (item) {
+      return {
+        code: (item && (item.code || extractGcFromUrl(item.url))) || '?',
+        reason: (item && (item.reason || item.error)) || 'Nieznany błąd'
+      };
+    });
+  }
+
+  function estimateEtaSeconds(remainingCount, opts) {
+    var rem = Math.max(0, Number(remainingCount) || 0);
+    if (rem <= 0) return 0;
+    var perLogSec = 8;
+    var cooldowns = 0;
+    if (opts && opts.cooldownEvery > 0 && opts.cooldownSeconds > 0 && rem > opts.cooldownEvery) {
+      cooldowns = Math.floor((rem - 1) / opts.cooldownEvery) * opts.cooldownSeconds;
+    }
+    return rem * perLogSec + cooldowns;
+  }
+
+  function formatEtaLabel(etaSec) {
+    var s = Math.max(0, Math.round(Number(etaSec) || 0));
+    if (s < 60) return '~' + s + ' s';
+    var mins = Math.round(s / 60);
+    if (mins < 60) return '~' + mins + ' min';
+    var h = Math.floor(mins / 60);
+    var m = mins % 60;
+    return '~' + h + ' h' + (m > 0 ? ' ' + m + ' min' : '');
+  }
+
+  function restoreDocumentTitle() {
+    try {
+      if (initialDocumentTitle && typeof document !== 'undefined') {
+        document.title = initialDocumentTitle;
+      }
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  function updateDocumentTitleForQueue(status) {
+    try {
+      if (typeof document === 'undefined' || !status) return;
+      if (!initialDocumentTitle && document.title) {
+        initialDocumentTitle = document.title;
+      }
+      var total = Number(status.total) || 0;
+      var done = Number(status.completed) || 0;
+      if (status.state === 'running') {
+        var codePart = status.currentCode ? ' ' + status.currentCode : '';
+        var etaPart = status.etaSeconds ? ' · ' + formatEtaLabel(status.etaSeconds) : '';
+        document.title = '[' + done + '/' + total + ']' + codePart + etaPart + ' — Jeżykk';
+      } else if (status.state === 'cooldown') {
+        var leftSec = Math.max(0, Math.ceil(((status.cooldownUntil || 0) - Date.now()) / 1000));
+        document.title = '[PRZERWA ' + leftSec + 's · ' + done + '/' + total + '] — Jeżykk';
+      } else if (status.state === 'paused') {
+        document.title = '[PAUZA ' + done + '/' + total + '] — Jeżykk';
+      } else {
+        restoreDocumentTitle();
+      }
+    } catch (e) {
+      // ignore
+    }
+  }
+
   function buildQueueSummaryMessage(headerText, options) {
     var opts = options || {};
     var favs = getFavList();
@@ -2094,8 +2442,28 @@
     var photoUploaded = GM_getValue(PHOTO_UPLOADED_KEY, []);
     var photoFailed = GM_getValue(PHOTO_FAILED_KEY, []);
     var remainingQueue = GM_getValue(QUEUE_KEY, []);
+    var failedItems = getFailedItemsForStatus();
+    var totalCount = Number(GM_getValue(QUEUE_TOTAL_KEY, 0)) || 0;
+    var completedCount = Number(GM_getValue(QUEUE_COMPLETED_KEY, 0)) || 0;
 
     var lines = [headerText];
+
+    if (totalCount > 0) {
+      lines.push('');
+      lines.push('Postęp: opublikowano ' + completedCount + ' / ' + totalCount + (failedItems.length > 0 ? ' (pominięto/błędy: ' + failedItems.length + ')' : ''));
+    }
+
+    if (failedItems.length > 0) {
+      lines.push('');
+      lines.push('--- Pominięte / błędne drafty (' + failedItems.length + ') ---');
+      failedItems.slice(0, 20).forEach(function (item) {
+        lines.push('• ' + item.code + ' - ' + item.reason);
+      });
+      if (failedItems.length > 20) {
+        lines.push('… oraz ' + (failedItems.length - 20) + ' więcej (pełna lista w konsoli i na stronie draftów).');
+      }
+      console.warn('[GC Drafts Auto] Lista pominiętych/błędnych draftów:', failedItems);
+    }
 
     if (favs.length > 0 || awarded.length > 0 || favFailed.length > 0) {
       lines.push('');
@@ -2143,21 +2511,58 @@
     return lines.join('\n');
   }
 
-  function stopQueue(reason) {
+  function stopQueue(reason, options) {
+    var opts = options || {};
     GM_setValue(ACTIVE_KEY, false);
+    GM_setValue(QUEUE_PAUSED_KEY, false);
     GM_setValue(ACTIVE_STEP_URL_KEY, '');
     GM_setValue(LAST_ADVANCE_AT_KEY, 0);
+    GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+    GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+    var floatingPanel = document.getElementById('gc-queue-control-panel');
+    if (floatingPanel) floatingPanel.remove();
     var floating = document.getElementById('gc-stop-queue-btn');
     if (floating) floating.remove();
+    restoreDocumentTitle();
+    if (!opts.keepStatus) {
+      writeQueueStatus({
+        state: 'idle',
+        cooldownUntil: 0,
+        etaSeconds: 0,
+        message: reason || ''
+      });
+    }
     if (reason) console.warn('[GC Drafts Auto] Stopped:', reason);
   }
 
   async function finishQueueAndCleanup(headerText) {
-    var summary = buildQueueSummaryMessage(headerText);
-    stopQueue();
+    var totalCount = Number(GM_getValue(QUEUE_TOTAL_KEY, 0)) || 0;
+    var completedCount = Number(GM_getValue(QUEUE_COMPLETED_KEY, 0)) || 0;
+    var failedItems = getFailedItemsForStatus();
+    var finalHeader =
+      failedItems.length > 0
+        ? 'Kolejka zakończona z pominiętymi wpisami (' + completedCount + '/' + (totalCount || completedCount + failedItems.length) + ', błędów: ' + failedItems.length + ').'
+        : headerText;
+    var summary = buildQueueSummaryMessage(finalHeader);
+    stopQueue(null, { keepStatus: true });
     GM_setValue(QUEUE_KEY, []);
+    GM_setValue(FAILED_KEY, []);
+    GM_setValue(QUEUE_TOTAL_KEY, 0);
+    GM_setValue(QUEUE_COMPLETED_KEY, 0);
     clearFavData();
     await clearBridgeBundle();
+    writeQueueStatus({
+      state: 'completed',
+      total: totalCount || completedCount + failedItems.length,
+      completed: completedCount,
+      failed: failedItems.length,
+      failedItems: failedItems,
+      currentCode: '',
+      cooldownUntil: 0,
+      etaSeconds: 0,
+      lastError: failedItems.length > 0 ? failedItems[0].reason : null,
+      message: finalHeader
+    });
     alert(summary);
   }
 
@@ -3990,17 +4395,342 @@
     throw lastError || new Error('POST failed after retries');
   }
 
-  async function advanceQueueToNext(expectedUrl) {
+  var MAX_CONSECUTIVE_ERRORS = 3;
+  var queueControlListenerInstalled = false;
+  var skipCurrentPausedItemRequested = false;
+
+  function isGlobalBlockingError(errMessage) {
+    var msg = String(errMessage || '').toLowerCase();
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return true;
+    }
+    if (
+      /\/account\/signin|\/login\b/i.test(location.pathname || '') ||
+      /cloudflare|just a moment|attention required|429|too many requests|rate.?limit|zaloguj|sign in|log in|session expired|sesja wygas|network error|failed to fetch|offline/i.test(msg)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function buildLiveQueueStatusPayload(overrides) {
+    var queue = GM_getValue(QUEUE_KEY, []);
+    var opts = getActiveQueueOptions();
+    var total = Number(GM_getValue(QUEUE_TOTAL_KEY, 0)) || queue.length;
+    var completed = Number(GM_getValue(QUEUE_COMPLETED_KEY, 0)) || 0;
+    var failedItems = getFailedItemsForStatus();
+    var currentUrl = queue.length > 0 ? queue[0] : '';
+    var currentCode = extractGcFromUrl(currentUrl) || getCurrentComposeGcCode() || '';
+    var cooldownUntil = Number(GM_getValue(QUEUE_COOLDOWN_UNTIL_KEY, 0)) || 0;
+    var isPaused = Boolean(GM_getValue(QUEUE_PAUSED_KEY, false));
+    var isActive = Boolean(GM_getValue(ACTIVE_KEY, false));
+
+    var state = 'idle';
+    if (isActive) {
+      if (isPaused) {
+        state = 'paused';
+      } else if (cooldownUntil > Date.now()) {
+        state = 'cooldown';
+      } else {
+        state = 'running';
+      }
+    }
+
+    var base = {
+      state: state,
+      total: total,
+      completed: completed,
+      failed: failedItems.length,
+      failedItems: failedItems,
+      currentCode: currentCode,
+      cooldownUntil: cooldownUntil > Date.now() ? cooldownUntil : 0,
+      etaSeconds: estimateEtaSeconds(queue.length, opts)
+    };
+    return Object.assign(base, overrides || {});
+  }
+
+  function syncLiveQueueStatusAndUi(overrides) {
+    var payload = writeQueueStatus(buildLiveQueueStatusPayload(overrides));
+    updateDocumentTitleForQueue(payload);
+    renderQueueControlPanel(payload);
+    return payload;
+  }
+
+  function renderQueueControlPanel(statusOverride) {
+    if (!GM_getValue(ACTIVE_KEY, false)) {
+      var existingGone = document.getElementById('gc-queue-control-panel');
+      if (existingGone) existingGone.remove();
+      return;
+    }
+    if (!document.body) return;
+
+    var status = statusOverride || buildLiveQueueStatusPayload();
+    var panel = document.getElementById('gc-queue-control-panel');
+    if (!panel) {
+      panel = document.createElement('div');
+      panel.id = 'gc-queue-control-panel';
+      panel.style.cssText = [
+        'position:fixed',
+        'bottom:16px',
+        'right:16px',
+        'z-index:999999',
+        'display:flex',
+        'flex-direction:column',
+        'gap:8px',
+        'min-width:250px',
+        'max-width:340px',
+        'padding:10px 12px',
+        'background:#1C1917',
+        'color:#FAF8F4',
+        'border:1px solid #44403C',
+        'border-radius:10px',
+        'font-family:system-ui,-apple-system,sans-serif',
+        'font-size:12px',
+        'box-shadow:0 8px 24px rgba(0,0,0,0.34)'
+      ].join(';');
+
+      var headerEl = document.createElement('div');
+      headerEl.id = 'gc-qcp-header';
+      headerEl.style.cssText = 'font-weight:700;font-size:13px;display:flex;justify-content:space-between;align-items:center;gap:8px;';
+
+      var subEl = document.createElement('div');
+      subEl.id = 'gc-qcp-sub';
+      subEl.style.cssText = 'color:#D6D3D1;font-size:11px;line-height:1.35;';
+
+      var btnRow = document.createElement('div');
+      btnRow.id = 'gc-qcp-actions';
+      btnRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;margin-top:2px;';
+
+      var pauseBtn = document.createElement('button');
+      pauseBtn.id = 'gc-qcp-pause-btn';
+      pauseBtn.type = 'button';
+      pauseBtn.style.cssText = 'padding:5px 10px;border-radius:6px;border:1px solid #57534E;background:#292524;color:#FAF8F4;cursor:pointer;font-size:12px;font-weight:600;';
+      pauseBtn.addEventListener('click', function () {
+        var pausedNow = Boolean(GM_getValue(QUEUE_PAUSED_KEY, false));
+        if (pausedNow) {
+          GM_setValue(QUEUE_PAUSED_KEY, false);
+          GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+          syncLiveQueueStatusAndUi({ state: 'running', lastError: null, message: 'Wznowiono publikację.' });
+        } else {
+          GM_setValue(QUEUE_PAUSED_KEY, true);
+          syncLiveQueueStatusAndUi({ state: 'paused', message: 'Kolejka wstrzymana ręcznie.' });
+        }
+      });
+
+      var skipCooldownBtn = document.createElement('button');
+      skipCooldownBtn.id = 'gc-qcp-skip-cooldown-btn';
+      skipCooldownBtn.type = 'button';
+      skipCooldownBtn.textContent = '⏭ Pomiń przerwę';
+      skipCooldownBtn.style.cssText = 'display:none;padding:5px 10px;border-radius:6px;border:1px solid #94632D;background:#94632D;color:#fff;cursor:pointer;font-size:12px;font-weight:600;';
+      skipCooldownBtn.addEventListener('click', function () {
+        GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+        syncLiveQueueStatusAndUi({ state: 'running', cooldownUntil: 0, message: 'Pominięto przerwę anty-limitową.' });
+      });
+
+      var skipItemBtn = document.createElement('button');
+      skipItemBtn.id = 'gc-qcp-skip-item-btn';
+      skipItemBtn.type = 'button';
+      skipItemBtn.textContent = '⏭ Pomiń draft';
+      skipItemBtn.style.cssText = 'display:none;padding:5px 10px;border-radius:6px;border:1px solid #B45309;background:#B45309;color:#fff;cursor:pointer;font-size:12px;font-weight:600;';
+      skipItemBtn.addEventListener('click', function () {
+        skipCurrentPausedItemRequested = true;
+        GM_setValue(QUEUE_PAUSED_KEY, false);
+        GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+      });
+
+      var stopBtn = document.createElement('button');
+      stopBtn.id = 'gc-stop-queue-btn';
+      stopBtn.type = 'button';
+      stopBtn.textContent = '■ Stop';
+      stopBtn.style.cssText = 'padding:5px 10px;border-radius:6px;border:1px solid #991B1B;background:#B91C1C;color:#fff;cursor:pointer;font-size:12px;font-weight:600;margin-left:auto;';
+      stopBtn.addEventListener('click', function () {
+        var summary = buildQueueSummaryMessage('Kolejka zatrzymana ręcznie.', { includePending: true });
+        stopQueue('Stopped manually');
+        alert(summary);
+      });
+
+      btnRow.appendChild(pauseBtn);
+      btnRow.appendChild(skipCooldownBtn);
+      btnRow.appendChild(skipItemBtn);
+      btnRow.appendChild(stopBtn);
+
+      panel.appendChild(headerEl);
+      panel.appendChild(subEl);
+      panel.appendChild(btnRow);
+      document.body.appendChild(panel);
+    }
+
+    var hEl = document.getElementById('gc-qcp-header');
+    var sEl = document.getElementById('gc-qcp-sub');
+    var pBtn = document.getElementById('gc-qcp-pause-btn');
+    var scBtn = document.getElementById('gc-qcp-skip-cooldown-btn');
+    var siBtn = document.getElementById('gc-qcp-skip-item-btn');
+
+    var done = Number(status.completed) || 0;
+    var total = Number(status.total) || 0;
+    var failedCount = Number(status.failed) || 0;
+    var etaText = status.etaSeconds ? formatEtaLabel(status.etaSeconds) : '';
+
+    if (hEl) {
+      var titlePrefix =
+        status.state === 'paused'
+          ? '⏸ Wstrzymano'
+          : status.state === 'cooldown'
+          ? '⏳ Przerwa anty-limitowa'
+          : '▶ Publikowanie';
+      hEl.textContent = titlePrefix + ' · ' + done + '/' + total + (failedCount > 0 ? ' (bł: ' + failedCount + ')' : '');
+    }
+    if (sEl) {
+      if (status.state === 'cooldown') {
+        var leftSec = Math.max(1, Math.ceil(((status.cooldownUntil || 0) - Date.now()) / 1000));
+        sEl.textContent = 'Odpoczynek przed kolejnym logiem: ' + leftSec + ' s' + (etaText ? ' · pozostało ' + etaText : '');
+      } else if (status.state === 'paused') {
+        sEl.textContent = status.lastError
+          ? 'Powód: ' + status.lastError
+          : 'Kliknij „Wznów”, aby kontynuować kolejkę' + (status.currentCode ? ' (' + status.currentCode + ')' : '') + '.';
+      } else {
+        sEl.textContent =
+          (status.currentCode ? 'Bieżący: ' + status.currentCode : 'Przetwarzanie…') +
+          (etaText ? ' · szac. czas: ' + etaText : '');
+      }
+    }
+    if (pBtn) {
+      pBtn.textContent = status.state === 'paused' ? '▶ Wznów' : '⏸ Pauza';
+    }
+    if (scBtn) {
+      scBtn.style.display = status.state === 'cooldown' ? 'inline-block' : 'none';
+    }
+    if (siBtn) {
+      siBtn.style.display = status.state === 'paused' ? 'inline-block' : 'none';
+    }
+  }
+
+  function installQueueControlListener() {
+    if (queueControlListenerInstalled || typeof GM_addValueChangeListener !== 'function') return;
+    queueControlListenerInstalled = true;
+    try {
+      GM_addValueChangeListener(QUEUE_CONTROL_KEY, function (_name, _oldVal, newVal) {
+        var ctrl = safeParse(newVal);
+        if (!ctrl || !ctrl.command) return;
+        if (ctrl.command === 'stop') {
+          stopQueue('Stopped remotely from Jeżykk');
+        } else if (ctrl.command === 'pause') {
+          GM_setValue(QUEUE_PAUSED_KEY, true);
+          renderQueueControlPanel();
+        } else if (ctrl.command === 'resume') {
+          GM_setValue(QUEUE_PAUSED_KEY, false);
+          GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+          renderQueueControlPanel();
+        } else if (ctrl.command === 'skip-cooldown') {
+          GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+          renderQueueControlPanel();
+        }
+      });
+    } catch (e) {
+      // ignore listener errors
+    }
+  }
+
+  async function waitWhilePausedOrCooldown(currentCode) {
+    var lastBroadcastAt = 0;
+    while (GM_getValue(ACTIVE_KEY, false)) {
+      if (skipCurrentPausedItemRequested) {
+        return { active: true, skipCurrent: true };
+      }
+
+      var isPaused = Boolean(GM_getValue(QUEUE_PAUSED_KEY, false));
+      var cooldownUntil = Number(GM_getValue(QUEUE_COOLDOWN_UNTIL_KEY, 0)) || 0;
+      var now = Date.now();
+
+      if (isPaused) {
+        if (now - lastBroadcastAt >= 1500) {
+          syncLiveQueueStatusAndUi({
+            state: 'paused',
+            currentCode: currentCode || ''
+          });
+          lastBroadcastAt = now;
+        } else {
+          renderQueueControlPanel();
+        }
+        await sleep(400);
+        continue;
+      }
+
+      if (cooldownUntil > now) {
+        if (now - lastBroadcastAt >= 1000) {
+          var leftSec = Math.max(1, Math.ceil((cooldownUntil - now) / 1000));
+          syncLiveQueueStatusAndUi({
+            state: 'cooldown',
+            currentCode: currentCode || '',
+            cooldownUntil: cooldownUntil,
+            message: 'Przerwa anty-limitowa: ' + leftSec + ' s…'
+          });
+          lastBroadcastAt = now;
+        } else {
+          renderQueueControlPanel();
+        }
+        await sleep(400);
+        continue;
+      }
+
+      if (cooldownUntil > 0) {
+        GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+      }
+      return { active: true, skipCurrent: false };
+    }
+    return { active: false, skipCurrent: false };
+  }
+
+  async function advanceQueueToNext(expectedUrl, options) {
+    var opts = options || {};
+    var queueOpts = getActiveQueueOptions();
     var currentQueue = GM_getValue(QUEUE_KEY, []);
     var remaining = currentQueue;
+    var advanced = false;
+
     if (currentQueue.length > 0 && (!expectedUrl || currentQueue[0] === expectedUrl)) {
       remaining = currentQueue.slice(1);
       GM_setValue(QUEUE_KEY, remaining);
+      advanced = true;
     }
     GM_setValue(ACTIVE_STEP_URL_KEY, '');
     GM_setValue(LAST_ADVANCE_AT_KEY, Date.now());
 
+    var completed = Number(GM_getValue(QUEUE_COMPLETED_KEY, 0)) || 0;
+    if (advanced && !opts.skipped) {
+      completed += 1;
+      GM_setValue(QUEUE_COMPLETED_KEY, completed);
+      GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+    }
+
     if (remaining.length > 0) {
+      var nextCode = extractGcFromUrl(remaining[0]) || '';
+
+      // Tryb Maraton 500+: automatyczna przerwa anty-limitowa co N opublikowanych logów
+      if (
+        advanced &&
+        !opts.skipped &&
+        queueOpts.cooldownEvery > 0 &&
+        queueOpts.cooldownSeconds > 0 &&
+        completed > 0 &&
+        completed % queueOpts.cooldownEvery === 0
+      ) {
+        var jitterSec = randInt(0, 10);
+        var pauseMs = (queueOpts.cooldownSeconds + jitterSec) * 1000;
+        GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, Date.now() + pauseMs);
+        console.log('[GC Drafts Auto] Batch cooldown triggered after ' + completed + ' logs (' + Math.round(pauseMs / 1000) + 's)');
+      }
+
+      syncLiveQueueStatusAndUi({
+        currentCode: nextCode,
+        message: opts.skipped
+          ? 'Pominięto błędny draft, przejście do ' + (nextCode || 'kolejnego') + '…'
+          : 'Przejście do kolejnego draftu: ' + (nextCode || '…')
+      });
+
+      var waitRes = await waitWhilePausedOrCooldown(nextCode);
+      if (!waitRes.active || !GM_getValue(ACTIVE_KEY, false)) return;
+
       console.log('[GC Drafts Auto] Navigating to next draft (' + remaining.length + ' left):', remaining[0]);
       location.assign(remaining[0]);
     } else {
@@ -4014,13 +4744,20 @@
 
     if (!GM_getValue(ACTIVE_KEY, false)) return;
 
+    installQueueControlListener();
+
     var queue = GM_getValue(QUEUE_KEY, []);
     if (!queue.length) {
       await finishQueueAndCleanup('Kolejka draftów zakończona. Lista FP i zdjęć została wyczyszczona.');
       return;
     }
 
+    if (!Number(GM_getValue(QUEUE_TOTAL_KEY, 0))) {
+      GM_setValue(QUEUE_TOTAL_KEY, queue.length);
+    }
+
     await waitForWindowLoad();
+    renderQueueControlPanel();
 
     // Jesli strona po publikacji przekierowala poza /compose (np. /live/geocache/GC.../log/..., /geocache/GC... lub /account/drafts)
     if (!isComposePage()) {
@@ -4036,6 +4773,9 @@
         var latestQueue = GM_getValue(QUEUE_KEY, []);
         GM_setValue(ACTIVE_STEP_URL_KEY, '');
         if (latestQueue.length > 0) {
+          var nextCodeAfterRedirect = extractGcFromUrl(latestQueue[0]) || '';
+          var waitRedirect = await waitWhilePausedOrCooldown(nextCodeAfterRedirect);
+          if (!waitRedirect.active || !GM_getValue(ACTIVE_KEY, false)) return;
           GM_setValue(LAST_ADVANCE_AT_KEY, Date.now());
           location.assign(latestQueue[0]);
         } else {
@@ -4045,14 +4785,28 @@
       return;
     }
 
+    var currentQueueUrl = queue[0];
+    var gcCode = getCurrentComposeGcCode() || extractGcFromUrl(currentQueueUrl) || '';
+
     try {
-      var currentQueueUrl = queue[0];
+      syncLiveQueueStatusAndUi({
+        state: 'running',
+        currentCode: gcCode,
+        lastError: null,
+        message: 'Publikowanie ' + (gcCode || 'draftu') + '…'
+      });
+
+      var preWait = await waitWhilePausedOrCooldown(gcCode);
+      if (!preWait.active || !GM_getValue(ACTIVE_KEY, false)) return;
+      if (preWait.skipCurrent) {
+        skipCurrentPausedItemRequested = false;
+        await advanceQueueToNext(currentQueueUrl, { skipped: true });
+        return;
+      }
 
       console.log('[GC Drafts Auto] Page loaded, waiting before processing...');
       await randomSleep(TIMING.afterPageLoad);
       if (!GM_getValue(ACTIVE_KEY, false)) return;
-
-      var gcCode = getCurrentComposeGcCode();
 
       // Krok 1: Wgraj zdjecia z paczki Jezykk i poczekaj na zakonczenie uploadu
       await tryUploadQueuedPhotos(gcCode);
@@ -4061,6 +4815,14 @@
       // Krok 2: Przyznaj punkt ulubiony (Fav)
       await tryAwardFavoritePoint(gcCode);
       if (!GM_getValue(ACTIVE_KEY, false)) return;
+
+      var beforeSubmitWait = await waitWhilePausedOrCooldown(gcCode);
+      if (!beforeSubmitWait.active || !GM_getValue(ACTIVE_KEY, false)) return;
+      if (beforeSubmitWait.skipCurrent) {
+        skipCurrentPausedItemRequested = false;
+        await advanceQueueToNext(currentQueueUrl, { skipped: true });
+        return;
+      }
 
       // Krok 3: Wyslij log
       await submitWithRetry(
@@ -4075,49 +4837,65 @@
       if (!GM_getValue(ACTIVE_KEY, false)) return;
       await advanceQueueToNext(currentQueueUrl);
     } catch (err) {
+      var errMsg = err && err.message ? err.message : String(err);
       var failed = GM_getValue(FAILED_KEY, []);
-      failed.push({ url: location.href, error: err.message, at: new Date().toISOString() });
+      failed.push({
+        code: gcCode || '?',
+        url: location.href,
+        reason: errMsg,
+        error: errMsg,
+        at: new Date().toISOString()
+      });
       GM_setValue(FAILED_KEY, failed);
 
-      var summary = buildQueueSummaryMessage(
-        'Kolejka zatrzymana na:\n' + location.href + '\n\nPowod: ' + err.message,
-        { includePending: true }
-      );
-      stopQueue(err.message);
-      console.error('[GC Drafts Auto] Error on draft:', location.href, err);
-      alert(summary);
+      var consecutive = (Number(GM_getValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0)) || 0) + 1;
+      GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, consecutive);
+
+      var queueOpts = getActiveQueueOptions();
+      var shouldSkip =
+        queueOpts.skipFailedItems &&
+        !isGlobalBlockingError(errMsg) &&
+        consecutive < MAX_CONSECUTIVE_ERRORS;
+
+      console.error('[GC Drafts Auto] Error on draft (' + gcCode + ', consecutive=' + consecutive + ', skip=' + shouldSkip + '):', location.href, err);
+
+      if (shouldSkip) {
+        syncLiveQueueStatusAndUi({
+          lastError: errMsg,
+          message: 'Pominięto ' + (gcCode || 'draft') + ' (' + errMsg + ') — kontynuacja kolejki…'
+        });
+        await sleep(1200);
+        if (!GM_getValue(ACTIVE_KEY, false)) return;
+        await advanceQueueToNext(currentQueueUrl, { skipped: true });
+        return;
+      }
+
+      // Błąd globalny lub seria 3 błędów pod rząd -> bezpieczna PAUZA (z zachowaniem całej pozostałej kolejki!)
+      GM_setValue(QUEUE_PAUSED_KEY, true);
+      syncLiveQueueStatusAndUi({
+        state: 'paused',
+        currentCode: gcCode,
+        lastError: errMsg,
+        message: 'Wstrzymano kolejkę na ' + (gcCode || location.href) + ': ' + errMsg
+      });
+
+      var resumeWait = await waitWhilePausedOrCooldown(gcCode);
+      if (!resumeWait.active || !GM_getValue(ACTIVE_KEY, false)) return;
+      if (resumeWait.skipCurrent) {
+        skipCurrentPausedItemRequested = false;
+        await advanceQueueToNext(currentQueueUrl, { skipped: true });
+      } else {
+        // Po ręcznym wznowieniu odśwież bieżący draft i spróbuj ponownie
+        GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+        location.assign(currentQueueUrl);
+      }
     }
   }
 
   function injectStopFloatingButtonIfActive() {
-    if (!GM_getValue(ACTIVE_KEY, false) || document.getElementById('gc-stop-queue-btn')) return;
-
-    var stopBtn = document.createElement('button');
-    stopBtn.id = 'gc-stop-queue-btn';
-    stopBtn.type = 'button';
-    stopBtn.textContent = 'Zatrzymaj kolejkę';
-    stopBtn.style.position = 'fixed';
-    stopBtn.style.bottom = '16px';
-    stopBtn.style.right = '16px';
-    stopBtn.style.zIndex = '999999';
-    stopBtn.style.padding = '10px 16px';
-    stopBtn.style.background = '#B91C1C';
-    stopBtn.style.color = '#fff';
-    stopBtn.style.border = '1px solid #991B1B';
-    stopBtn.style.borderRadius = '8px';
-    stopBtn.style.cursor = 'pointer';
-    stopBtn.style.fontFamily = 'system-ui, -apple-system, sans-serif';
-    stopBtn.style.fontSize = '13px';
-    stopBtn.style.fontWeight = '600';
-    stopBtn.style.boxShadow = '0 4px 14px rgba(0,0,0,0.24)';
-
-    stopBtn.addEventListener('click', function () {
-      var summary = buildQueueSummaryMessage('Kolejka zatrzymana ręcznie.', { includePending: true });
-      stopQueue('Stopped manually');
-      alert(summary);
-    });
-
-    document.body.appendChild(stopBtn);
+    if (!GM_getValue(ACTIVE_KEY, false)) return;
+    installQueueControlListener();
+    renderQueueControlPanel();
   }
 
   // Ręczny przycisk wgrywania zdjęć na pojedynczej stronie /compose, gdy kolejka NIE jest aktywna
@@ -4320,6 +5098,203 @@
     placeBridgeBanner(banner);
   }
 
+  function isElementVisibleForClick(el) {
+    if (!el || el.disabled) return false;
+    try {
+      var style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+      if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+        return false;
+      }
+    } catch (e) {
+      // ignore computed style errors in mocked environments
+    }
+    var wrapper = el.closest ? el.closest('.modal-wrapper') : null;
+    if (wrapper && wrapper.style && wrapper.style.display === 'none') {
+      return false;
+    }
+    return true;
+  }
+
+  function isDraftsListExplicitlyEmpty() {
+    var emptyEl = document.querySelector('#draftList .drafts-empty, .draft-list .drafts-empty');
+    if (emptyEl) return true;
+    var heading = document.querySelector('#draftsHeadingContiner h1');
+    if (heading && queryAllFirst(SELECTORS.draftItem).length === 0 && !findNativeDeleteAllButton()) {
+      return Boolean(document.querySelector('#draftList ul, #draftList .callout'));
+    }
+    return false;
+  }
+
+  async function waitForDraftsListSettled(timeoutMs) {
+    var deadline = Date.now() + (timeoutMs || 12000);
+    while (Date.now() < deadline) {
+      var items = queryAllFirst(SELECTORS.draftItem);
+      var deleteBtn = findNativeDeleteAllButton();
+      if (items.length > 0 || (deleteBtn && !deleteBtn.disabled)) {
+        return { hasDrafts: true, count: items.length };
+      }
+      if (isDraftsListExplicitlyEmpty()) {
+        return { hasDrafts: false, count: 0 };
+      }
+      await sleep(250);
+    }
+    var finalItems = queryAllFirst(SELECTORS.draftItem);
+    var finalDeleteBtn = findNativeDeleteAllButton();
+    return {
+      hasDrafts: finalItems.length > 0 || Boolean(finalDeleteBtn && !finalDeleteBtn.disabled),
+      count: finalItems.length
+    };
+  }
+
+  function findDeleteConfirmModalButton() {
+    var dialogs = Array.prototype.slice.call(
+      document.querySelectorAll('.modal-confirm[role="dialog"], .modal-wrapper .modal-confirm, [role="dialog"][aria-modal="true"]')
+    );
+    for (var i = 0; i < dialogs.length; i++) {
+      var dialog = dialogs[i];
+      if (!isElementVisibleForClick(dialog)) continue;
+      var buttons = Array.prototype.slice.call(dialog.querySelectorAll('button'));
+      if (!buttons.length) continue;
+
+      // 1) Szukaj po tekście przycisku potwierdzającego usunięcie (EN / PL / inne języki)
+      for (var j = 0; j < buttons.length; j++) {
+        var b = buttons[j];
+        if (!isElementVisibleForClick(b)) continue;
+        var cls = (b.className || '').toLowerCase();
+        var txt = (b.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (cls.indexOf('btn-close') !== -1 || cls.indexOf('cancel') !== -1) continue;
+        if (/^(cancel|anuluj|zamknij|close|no|nie)$/i.test(txt)) continue;
+        if (/(yes,\s*delete|tak,\s*usu|delete\s+\d+\s+draft|usuń\s+\d+|confirm|btn-danger|btn-destructive)/i.test(txt + ' ' + cls)) {
+          return b;
+        }
+      }
+
+      // 2) Fallback: główny przycisk akcji w modal-confirm niebędący Cancel/Close
+      for (var k = buttons.length - 1; k >= 0; k--) {
+        var fb = buttons[k];
+        if (!isElementVisibleForClick(fb)) continue;
+        var fbCls = (fb.className || '').toLowerCase();
+        var fbTxt = (fb.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (fbCls.indexOf('btn-close') !== -1 || fbCls.indexOf('btn-link') !== -1 || fbCls.indexOf('cancel') !== -1) continue;
+        if (/^(cancel|anuluj|zamknij|close|no|nie)$/i.test(fbTxt)) continue;
+        return fb;
+      }
+    }
+    return null;
+  }
+
+  async function waitForDeleteConfirmModalButton(timeoutMs) {
+    var deadline = Date.now() + (timeoutMs || 6000);
+    while (Date.now() < deadline) {
+      var btn = findDeleteConfirmModalButton();
+      if (btn) return btn;
+      await sleep(150);
+    }
+    return null;
+  }
+
+  async function waitForDraftsClearedAfterDelete(prevAlertText, timeoutMs) {
+    var deadline = Date.now() + (timeoutMs || 15000);
+    while (Date.now() < deadline) {
+      var alertEl = document.querySelector('#alertContainer .alert-danger, #alertContainer .alert-error');
+      if (alertEl) {
+        var errTxt = (alertEl.innerText || alertEl.textContent || '').replace(/\s+/g, ' ').trim();
+        return { ok: false, reason: errTxt || 'Geocaching.com zgłosił błąd usuwania draftów.' };
+      }
+
+      var count = queryAllFirst(SELECTORS.draftItem).length;
+      var alertText = getAlertContainerText();
+      var hasDeletedSuccess =
+        Boolean(document.querySelector('#alertContainer .alert-success')) &&
+        alertText &&
+        alertText !== prevAlertText;
+
+      if (count === 0 && (isDraftsListExplicitlyEmpty() || hasDeletedSuccess)) {
+        return { ok: true, alertText: alertText };
+      }
+      await sleep(250);
+    }
+    var remaining = queryAllFirst(SELECTORS.draftItem).length;
+    if (remaining === 0) {
+      return { ok: true, alertText: getAlertContainerText() };
+    }
+    return {
+      ok: false,
+      reason: 'Przekroczono czas oczekiwania na usunięcie starych draftów (pozostało: ' + remaining + ').'
+    };
+  }
+
+  async function autoDeleteExistingDraftsIfNeeded(manifest) {
+    if (!manifest || !manifest.replaceExistingDrafts) {
+      return { ok: true, deleted: false };
+    }
+
+    var settled = await waitForDraftsListSettled(12000);
+    var replacedBundleId = await gmGetAsync(REPLACE_DELETED_BUNDLE_KEY, '');
+    var alreadyAttemptedForBundle = Boolean(manifest.bundleId) && replacedBundleId === manifest.bundleId;
+
+    if (!settled.hasDrafts) {
+      return { ok: true, deleted: alreadyAttemptedForBundle };
+    }
+
+    if (alreadyAttemptedForBundle) {
+      return {
+        ok: false,
+        reason: 'Poprzednie usuwanie starych draftów nie wyczyściło listy — usuń stare drafty ręcznie i kliknij "Wgraj plik .txt ponownie".'
+      };
+    }
+
+    var nativeDeleteAll = findNativeDeleteAllButton();
+    if (!nativeDeleteAll || nativeDeleteAll.disabled) {
+      return {
+        ok: false,
+        reason: 'Nie znaleziono przycisku "Delete All" na stronie draftów — usuń stare drafty ręcznie przed wgraniem nowej paczki.'
+      };
+    }
+
+    setBridgeBannerStatus('Usuwanie starych draftów z Geocaching.com przed wgraniem nowej paczki…');
+    ensureBridgeBannerMounted();
+    writeQueueStatus({
+      state: 'deleting-old',
+      bundleId: manifest.bundleId || '',
+      total: Number(manifest.draftCount) || 0,
+      completed: 0,
+      failed: 0,
+      message: 'Usuwanie starych draftów z Geocaching.com…'
+    });
+
+    var prevAlertText = getAlertContainerText();
+    nativeDeleteAll.click();
+
+    var confirmBtn = await waitForDeleteConfirmModalButton(6000);
+    if (!confirmBtn) {
+      return {
+        ok: false,
+        reason: 'Nie wykryto okna potwierdzenia usunięcia draftów — potwierdź usunięcie ręcznie i kliknij "Wgraj plik .txt ponownie".'
+      };
+    }
+
+    // Zapisz znacznik PRZED kliknięciem potwierdzenia: jeśli GC natychmiast przeładuje stronę,
+    // po odświeżeniu skrypt zobaczy pustą listę i od razu wgra nową paczkę bez pętli usuwania.
+    if (manifest.bundleId) {
+      await gmSetAsync(REPLACE_DELETED_BUNDLE_KEY, manifest.bundleId);
+      try { GM_setValue(REPLACE_DELETED_BUNDLE_KEY, manifest.bundleId); } catch (e) {}
+    }
+
+    await sleep(180);
+    confirmBtn.click();
+
+    // Czekamy na wyczyszczenie listy (w przypadku przeładowania strony wykonanie naturalnie przerwie się i dokończy po reloadzie)
+    var clearRes = await waitForDraftsClearedAfterDelete(prevAlertText, 15000);
+    if (!clearRes.ok) {
+      return clearRes;
+    }
+
+    // Krótka pauza na stabilizację DOM po belce "Your drafts have been deleted."
+    await sleep(450);
+    return { ok: true, deleted: true, alertText: clearRes.alertText || '' };
+  }
+
   async function initDraftsUploadBridge() {
     if (!isDraftsPage() || bridgeAutoUploadStarted) return;
     bridgeAutoUploadStarted = true;
@@ -4358,19 +5333,73 @@
         'Nie wykryto pola #fileUpload na stronie - kliknij "Wgraj plik .txt ponownie", gdy lista draftów się załaduje.'
       );
       ensureBridgeBannerMounted();
+      writeQueueStatus({
+        state: 'error',
+        bundleId: manifest.bundleId || '',
+        message: 'Nie wykryto pola wgrywania draftów na Geocaching.com.'
+      });
       return;
+    }
+
+    // Wariant 1A: automatyczne usunięcie starych draftów przed wgraniem nowej paczki
+    if (manifest.replaceExistingDrafts) {
+      var delRes = await autoDeleteExistingDraftsIfNeeded(manifest);
+      if (!delRes.ok) {
+        setBridgeBannerStatus(delRes.reason || 'Nie udało się automatycznie usunąć starych draftów.');
+        ensureBridgeBannerMounted();
+        writeQueueStatus({
+          state: 'error',
+          bundleId: manifest.bundleId || '',
+          lastError: delRes.reason || 'Błąd usuwania starych draftów.',
+          message: delRes.reason || 'Nie udało się automatycznie usunąć starych draftów.'
+        });
+        return;
+      }
+      // Po in-place usunięciu upewnij się, że #fileUpload nadal jest podpięty w świeżym DOM
+      input = await waitForVisitsFileInput(8000);
+      if (!input) {
+        setBridgeBannerStatus('Usunięto stare drafty, ale nie znaleziono pola #fileUpload — kliknij "Wgraj plik .txt ponownie".');
+        ensureBridgeBannerMounted();
+        return;
+      }
     }
 
     // Krótka pauza na zakończenie podpinania listenerów Backbone po renderze
     await sleep(350);
     setBridgeBannerStatus('Automatyczne wgrywanie ' + (manifest.fileName || 'geocache_visits.txt') + ' do Geocaching.com…');
     ensureBridgeBannerMounted();
+    writeQueueStatus({
+      state: 'uploading',
+      bundleId: manifest.bundleId || '',
+      total: Number(manifest.draftCount) || 0,
+      completed: 0,
+      failed: 0,
+      message: 'Wgrywanie ' + (manifest.fileName || 'geocache_visits.txt') + ' na Geocaching.com…'
+    });
 
     var res = await injectVisitsFile();
     if (res.ok) {
-      setBridgeBannerStatus(formatUploadResultMessage(res, manifest));
+      var readyMsg = formatUploadResultMessage(res, manifest);
+      setBridgeBannerStatus(readyMsg);
+      writeQueueStatus({
+        state: 'ready-to-publish',
+        bundleId: manifest.bundleId || '',
+        total: Number(manifest.draftCount) || res.addedDrafts || 0,
+        completed: 0,
+        failed: 0,
+        failedItems: [],
+        lastError: null,
+        message: readyMsg
+      });
     } else {
-      setBridgeBannerStatus(res.reason || 'Nie udało się automatycznie wgrać pliku.');
+      var failMsg = res.reason || 'Nie udało się automatycznie wgrać pliku.';
+      setBridgeBannerStatus(failMsg);
+      writeQueueStatus({
+        state: 'error',
+        bundleId: manifest.bundleId || '',
+        lastError: failMsg,
+        message: failMsg
+      });
     }
     ensureBridgeBannerMounted();
   }
@@ -4543,7 +5572,10 @@
         var photoSummary = getQueuedPhotosSummary();
         var matchedPhotoGcs = photoSummary.cacheCodes.filter(function (gc) { return urlGcs.has(gc); });
 
-        var confirmMsg = 'Załadowano ' + urls.length + ' draftów.';
+        var queueOpts = getActiveQueueOptions();
+        var etaSeconds = estimateEtaSeconds(urls.length, queueOpts);
+
+        var confirmMsg = 'Załadowano ' + urls.length + ' draftów (szacowany czas: ' + formatEtaLabel(etaSeconds) + ').';
         if (favs.length > 0) {
           confirmMsg += '\nPunkty ulubione (FP) dopasowane do kolejki: ' + matchedFavs.length + ' / ' + favs.length + '.';
           if (missingFavs.length > 0) {
@@ -4553,20 +5585,44 @@
         if (photoSummary.totalPhotos > 0) {
           confirmMsg += '\nZdjęcia z Jeżykk dopasowane do kolejki: ' + matchedPhotoGcs.length + ' / ' + photoSummary.cacheCodes.length + ' keszy (' + photoSummary.totalPhotos + ' zdjęć łącznie).';
         }
+        if (queueOpts.cooldownEvery > 0 && queueOpts.cooldownSeconds > 0 && urls.length > queueOpts.cooldownEvery) {
+          confirmMsg += '\nTryb dużych paczek: przerwa ' + queueOpts.cooldownSeconds + ' s co ' + queueOpts.cooldownEvery + ' logów' + (queueOpts.skipFailedItems ? ', pomijanie pojedynczych błędów.' : '.');
+        } else if (queueOpts.skipFailedItems) {
+          confirmMsg += '\nPojedyncze błędy skrzynek będą pomijane i raportowane na końcu.';
+        }
         confirmMsg += '\n\nRozpocząć automatyczne publikowanie po kolei?';
 
         if (!confirm(confirmMsg)) {
           return;
         }
 
+        var firstCode = extractGcFromUrl(urls[0]) || '';
         GM_setValue(FAV_AWARDED_KEY, []);
         GM_setValue(FAV_FAILED_KEY, []);
         GM_setValue(PHOTO_UPLOADED_KEY, []);
         GM_setValue(PHOTO_FAILED_KEY, []);
+        GM_setValue(FAILED_KEY, []);
         GM_setValue(ACTIVE_STEP_URL_KEY, '');
         GM_setValue(LAST_ADVANCE_AT_KEY, Date.now());
+        GM_setValue(QUEUE_TOTAL_KEY, urls.length);
+        GM_setValue(QUEUE_COMPLETED_KEY, 0);
+        GM_setValue(QUEUE_PAUSED_KEY, false);
+        GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+        GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0);
         GM_setValue(QUEUE_KEY, urls);
         GM_setValue(ACTIVE_KEY, true);
+        writeQueueStatus({
+          state: 'running',
+          total: urls.length,
+          completed: 0,
+          failed: 0,
+          failedItems: [],
+          currentCode: firstCode,
+          cooldownUntil: 0,
+          etaSeconds: etaSeconds,
+          lastError: null,
+          message: 'Rozpoczęto publikowanie (' + urls.length + ' draftów)…'
+        });
         location.assign(urls[0]);
       } finally {
         isToolbarBusy = false;
@@ -4901,7 +5957,41 @@
     studioBar.appendChild(splitWrap);
     studioBar.appendChild(deleteAllBtn);
 
+    var existingQueue = GM_getValue(QUEUE_KEY, []);
+    var hasPausedQueue =
+      Boolean(GM_getValue(ACTIVE_KEY, false)) &&
+      Boolean(GM_getValue(QUEUE_PAUSED_KEY, false)) &&
+      Array.isArray(existingQueue) &&
+      existingQueue.length > 0;
+
     bar.appendChild(postBtn);
+    if (hasPausedQueue) {
+      var resumeBtn = document.createElement('button');
+      resumeBtn.id = 'gc-resume-queue-btn';
+      resumeBtn.type = 'button';
+      resumeBtn.className = 'gc-auto-btn gc-auto-btn-photos';
+      resumeBtn.textContent = '▶ Wznów kolejkę (' + existingQueue.length + ')';
+      resumeBtn.title = 'Wznów wstrzymaną kolejkę bez ponownego skanowania listy';
+      resumeBtn.addEventListener('click', function () {
+        var latest = GM_getValue(QUEUE_KEY, []);
+        if (!Array.isArray(latest) || !latest.length) {
+          alert('Brak pozostałych draftów w zapisanej kolejce.');
+          resumeBtn.remove();
+          return;
+        }
+        GM_setValue(QUEUE_PAUSED_KEY, false);
+        GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+        GM_setValue(ACTIVE_KEY, true);
+        writeQueueStatus({
+          state: 'running',
+          currentCode: extractGcFromUrl(latest[0]) || '',
+          lastError: null,
+          message: 'Wznowiono kolejkę (' + latest.length + ' pozostałych)…'
+        });
+        location.assign(latest[0]);
+      });
+      bar.appendChild(resumeBtn);
+    }
     bar.appendChild(favBtn);
     bar.appendChild(photosBtn);
 
@@ -5060,6 +6150,7 @@
     getManifest: loadManifestAsync,
     getFavoriteCodes: getFavList,
     getPhotosForCache: getPhotosForCache,
+    getQueueStatus: readQueueStatusAsync,
     injectVisitsFile: injectVisitsFile,
     uploadPhotosForCache: uploadPhotosForCache,
     clearBundle: clearBridgeBundle
