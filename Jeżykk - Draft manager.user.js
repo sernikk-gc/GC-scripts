@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jeżykk - Draft manager
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.7.3
+// @version      3.7.4
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       Jeżykk
 // @icon         https://draft.geopyra.pl/favicon.svg?v=jezykk1
@@ -36,13 +36,21 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.7.3';
+  var SCRIPT_VERSION = '3.7.4';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
   var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
   var STUDIO_HOSTS = ['draft.geopyra.pl'];
   var LAST_STUDIO_ORIGIN_KEY = 'jezykk_last_studio_origin_v1';
   var STUDIO_WINDOW_NAME = 'jezykk_draft_manager';
+
+  // Centralne wyrażenia regularne dla kodów GC (do 9 znaków po prefiksie GC)
+  var GC_CODE_EXACT_RE = /^GC[A-Z0-9]{1,9}$/;
+  var GC_CODE_EXACT_CI_RE = /^GC[A-Z0-9]{1,9}$/i;
+  var GC_CODE_GLOBAL_RE = /\bGC[A-Z0-9]{1,9}\b/g;
+  var GC_CODE_PREFIX_RE = /^GC[A-Z0-9]{1,9}\s+/i;
+  var GC_URL_GEOCACHE_RE = /\/(?:live\/)?geocache\/(GC[A-Z0-9]{1,9})(?=[_/?#]|$)/i;
+  var GC_URL_COORD_INFO_RE = /coord\.info\/(GC[A-Z0-9]{1,9})(?=[_/?#]|$)/i;
 
   // Klucze kolejki i Favów (kompatybilne z GC-scripts v2.x)
   var QUEUE_KEY = 'gc_auto_post_queue_v1';
@@ -394,6 +402,9 @@
             },
             ontimeout: function () {
               reject(new Error('Przekroczono czas oczekiwania na odpowiedź geocaching.com.'));
+            },
+            onabort: function () {
+              reject(new Error('Żądanie do geocaching.com zostało przerwane.'));
             }
           });
         } catch (err) {
@@ -525,7 +536,7 @@
         if (!name) {
           var ogMeta = doc.querySelector('meta[property="og:title"]');
           if (ogMeta && ogMeta.getAttribute('content')) {
-            name = decodeHtmlText(ogMeta.getAttribute('content')).replace(/^GC[A-Z0-9]{1,9}\s+/i, '').trim();
+            name = decodeHtmlText(ogMeta.getAttribute('content')).replace(GC_CODE_PREFIX_RE, '').trim();
           }
         }
       }
@@ -535,7 +546,7 @@
           headHtml.match(/<meta\s+[^>]*content=(["'])([\s\S]*?)\1[^>]*property=(["'])og:title\3/i);
         if (ogTitleMatch) {
           var rawOg = ogTitleMatch[3] !== undefined ? ogTitleMatch[3] : ogTitleMatch[2];
-          name = decodeHtmlText(rawOg).replace(/^GC[A-Z0-9]{1,9}\s+/i, '').trim();
+          name = decodeHtmlText(rawOg).replace(GC_CODE_PREFIX_RE, '').trim();
         }
       }
       if (!name) {
@@ -860,14 +871,131 @@
     var CACHE_INFO_OK_TTL_MS = 30 * 60 * 1000;
     var CACHE_INFO_NOT_FOUND_TTL_MS = 5 * 60 * 1000;
     var CACHE_INFO_MAX_ENTRIES = 500;
+    var CACHE_INFO_SESSION_STORAGE_KEY = 'jezykk_cache_info_lru_v1';
+    var CACHE_INFO_RATE_LIMIT_COOLDOWN_MS = 20 * 1000;
+    var CACHE_INFO_BLOCKED_COOLDOWN_MS = 30 * 1000;
+    var CACHE_INFO_MIN_COOLDOWN_MS = 5 * 1000;
+    var CACHE_INFO_MAX_COOLDOWN_MS = 120 * 1000;
     var cacheInfoCache = new Map();
     var cacheInfoInFlight = new Map();
+    var cacheInfoCooldownUntil = 0;
+    var cacheInfoCooldownReason = null;
+    var cacheInfoCooldownHttpStatus = 0;
+
+    function persistCacheInfoToSessionStorage() {
+      try {
+        if (typeof window === 'undefined' || !window.sessionStorage) return;
+        if (cacheInfoCache.size === 0) {
+          window.sessionStorage.removeItem(CACHE_INFO_SESSION_STORAGE_KEY);
+          return;
+        }
+        var payload = JSON.stringify(Array.from(cacheInfoCache.entries()));
+        try {
+          window.sessionStorage.setItem(CACHE_INFO_SESSION_STORAGE_KEY, payload);
+        } catch (quotaErr) {
+          // Przy przekroczeniu limitu sessionStorage przytnij najstarszą połowę wpisów i spróbuj raz jeszcze
+          var entries = Array.from(cacheInfoCache.entries());
+          var trimmed = entries.slice(Math.floor(entries.length / 2));
+          try {
+            window.sessionStorage.setItem(CACHE_INFO_SESSION_STORAGE_KEY, JSON.stringify(trimmed));
+          } catch (e2) {
+            // ignore storage quota errors; in-memory cache still works
+          }
+        }
+      } catch (e) {
+        // ignore sessionStorage access errors
+      }
+    }
+
+    function loadCacheInfoFromSessionStorage() {
+      try {
+        if (typeof window === 'undefined' || !window.sessionStorage) return;
+        var raw = window.sessionStorage.getItem(CACHE_INFO_SESSION_STORAGE_KEY);
+        if (!raw) return;
+        var parsed = safeParse(raw);
+        if (!Array.isArray(parsed)) return;
+        var now = Date.now();
+        for (var i = 0; i < parsed.length; i++) {
+          var pair = parsed[i];
+          if (!Array.isArray(pair) || pair.length !== 2) continue;
+          var key = pair[0];
+          var entry = pair[1];
+          if (
+            typeof key !== 'string' ||
+            !entry ||
+            typeof entry !== 'object' ||
+            typeof entry.expiresAt !== 'number' ||
+            !entry.value ||
+            typeof entry.value !== 'object' ||
+            now >= entry.expiresAt
+          ) {
+            continue;
+          }
+          if (entry.value.status !== 'ok' && entry.value.status !== 'not-found') continue;
+          cacheInfoCache.set(key, {
+            value: Object.assign({}, entry.value),
+            expiresAt: entry.expiresAt
+          });
+        }
+        while (cacheInfoCache.size > CACHE_INFO_MAX_ENTRIES) {
+          var oldestKey = cacheInfoCache.keys().next().value;
+          if (oldestKey === undefined) break;
+          cacheInfoCache.delete(oldestKey);
+        }
+      } catch (e) {
+        // ignore sessionStorage load errors
+      }
+    }
+
+    function resetCacheInfoCooldown() {
+      cacheInfoCooldownUntil = 0;
+      cacheInfoCooldownReason = null;
+      cacheInfoCooldownHttpStatus = 0;
+    }
+
+    function activateCacheInfoCooldown(reason, httpStatus, durationMs) {
+      var clamped = Math.max(
+        CACHE_INFO_MIN_COOLDOWN_MS,
+        Math.min(CACHE_INFO_MAX_COOLDOWN_MS, Number(durationMs) || CACHE_INFO_RATE_LIMIT_COOLDOWN_MS)
+      );
+      cacheInfoCooldownUntil = Date.now() + clamped;
+      cacheInfoCooldownReason = reason;
+      cacheInfoCooldownHttpStatus = httpStatus || 0;
+    }
+
+    function parseRetryAfterMs(responseHeaders) {
+      if (typeof responseHeaders !== 'string' || !responseHeaders) return 0;
+      var match = responseHeaders.match(/^retry-after\s*:\s*([^\r\n]+)/im);
+      if (!match || !match[1]) return 0;
+      var val = match[1].trim();
+      if (/^\d+$/.test(val)) {
+        var secs = parseInt(val, 10);
+        if (isFinite(secs) && secs > 0) {
+          return secs * 1000;
+        }
+      }
+      var dateMs = Date.parse(val);
+      if (isFinite(dateMs)) {
+        var delta = dateMs - Date.now();
+        if (delta > 0) return delta;
+      }
+      return 0;
+    }
+
+    function clearCacheInfoStore() {
+      cacheInfoCache.clear();
+      resetCacheInfoCooldown();
+      persistCacheInfoToSessionStorage();
+    }
+
+    loadCacheInfoFromSessionStorage();
 
     function getCachedCacheInfo(cacheKey) {
       var entry = cacheInfoCache.get(cacheKey);
       if (!entry) return null;
       if (Date.now() >= entry.expiresAt) {
         cacheInfoCache.delete(cacheKey);
+        persistCacheInfoToSessionStorage();
         return null;
       }
       // Odśwież pozycję LRU (najświeższy na końcu Map)
@@ -893,6 +1021,7 @@
         if (oldestKey === undefined) break;
         cacheInfoCache.delete(oldestKey);
       }
+      persistCacheInfoToSessionStorage();
     }
 
     async function fetchSingleCacheInfoNetwork(normalized, useSession) {
@@ -912,6 +1041,8 @@
       var body = typeof res.responseText === 'string' ? res.responseText : '';
 
       if (httpStatus === 429) {
+        var retryMs = parseRetryAfterMs(res.responseHeaders) || CACHE_INFO_RATE_LIMIT_COOLDOWN_MS;
+        activateCacheInfoCooldown('rate-limited', httpStatus, retryMs);
         return {
           code: normalized,
           status: 'rate-limited',
@@ -920,6 +1051,7 @@
         };
       }
       if (httpStatus === 403) {
+        activateCacheInfoCooldown('blocked', httpStatus, CACHE_INFO_BLOCKED_COOLDOWN_MS);
         return {
           code: normalized,
           status: 'blocked',
@@ -936,6 +1068,7 @@
         };
       }
       if (httpStatus === 404) {
+        resetCacheInfoCooldown();
         return { code: normalized, status: 'not-found', httpStatus: httpStatus };
       }
 
@@ -946,6 +1079,7 @@
         lowerBody.indexOf('attention required! | cloudflare') !== -1 ||
         (lowerBody.indexOf('<title>just a moment') !== -1 && lowerBody.indexOf('cloudflare') !== -1)
       ) {
+        activateCacheInfoCooldown('blocked', httpStatus, CACHE_INFO_BLOCKED_COOLDOWN_MS);
         return {
           code: normalized,
           status: 'blocked',
@@ -974,12 +1108,15 @@
 
       var parsed = parseGcPageHtml(body, finalUrl, normalized);
       parsed.httpStatus = httpStatus;
+      if (parsed.status === 'ok' || parsed.status === 'not-found') {
+        resetCacheInfoCooldown();
+      }
       return parsed;
     }
 
     async function fetchSingleCacheInfo(code, useSession, options) {
       var normalized = String(code || '').trim().toUpperCase();
-      if (!/^GC[A-Z0-9]{1,9}$/.test(normalized)) {
+      if (!GC_CODE_EXACT_RE.test(normalized)) {
         return { code: normalized, status: 'error', message: 'Nieprawidłowy kod GC.' };
       }
 
@@ -996,6 +1133,24 @@
 
       if (cacheInfoInFlight.has(cacheKey)) {
         return cacheInfoInFlight.get(cacheKey);
+      }
+
+      if (!forceRefresh && cacheInfoCooldownUntil > 0 && Date.now() < cacheInfoCooldownUntil) {
+        var waitSec = Math.max(1, Math.ceil((cacheInfoCooldownUntil - Date.now()) / 1000));
+        if (cacheInfoCooldownReason === 'blocked') {
+          return {
+            code: normalized,
+            status: 'blocked',
+            httpStatus: cacheInfoCooldownHttpStatus || 403,
+            message: 'Geocaching.com / Cloudflare zablokował zapytania — wstrzymano kolejne próby na ' + waitSec + ' s.'
+          };
+        }
+        return {
+          code: normalized,
+          status: 'rate-limited',
+          httpStatus: cacheInfoCooldownHttpStatus || 429,
+          message: 'Geocaching.com zwrócił limit zapytań (HTTP 429) — wstrzymano kolejne zapytania na ' + waitSec + ' s.'
+        };
       }
 
       var pendingPromise = (async function () {
@@ -1134,11 +1289,15 @@
         if (req.action === 'clear') {
           await gmDeleteAsync(MANIFEST_KEY);
           await gmDeleteAsync(PHOTO_DONE_CODES_KEY);
+          await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
           await gmSetAsync(FAVS_KEY, []);
           await gmSetAsync(FAV_AWARDED_KEY, []);
           await gmSetAsync(FAV_FAILED_KEY, []);
           await gmSetAsync(FAVS_SYNCED_BUNDLE_KEY, '');
+          await gmSetAsync(PHOTO_UPLOADED_KEY, []);
+          await gmSetAsync(PHOTO_FAILED_KEY, []);
           await cleanupOldPhotos(new Set());
+          clearCacheInfoStore();
           reply(req.requestId, true, { cleared: true });
           return;
         }
@@ -1784,7 +1943,7 @@
 
   function parseGcCodes(raw) {
     if (!raw || typeof raw !== 'string') return [];
-    var matches = raw.toUpperCase().match(/\bGC[A-Z0-9]{1,9}\b/g) || [];
+    var matches = raw.toUpperCase().match(GC_CODE_GLOBAL_RE) || [];
     return Array.from(new Set(matches));
   }
 
@@ -1803,18 +1962,18 @@
 
   function extractGcFromUrl(urlStr) {
     if (!urlStr) return null;
-    var match = String(urlStr).match(/\/(?:live\/)?geocache\/(GC[A-Z0-9]{1,9})(?=[_/?#]|$)/i);
+    var match = String(urlStr).match(GC_URL_GEOCACHE_RE);
     if (match) return match[1].toUpperCase();
     try {
       var u = new URL(urlStr, window.location.origin);
       var param = u.searchParams.get('gc');
-      if (param && /^GC[A-Z0-9]{1,9}$/i.test(param.trim())) {
+      if (param && GC_CODE_EXACT_CI_RE.test(param.trim())) {
         return param.trim().toUpperCase();
       }
     } catch (e) {
       // ignore
     }
-    var coordMatch = String(urlStr).match(/coord\.info\/(GC[A-Z0-9]{1,9})(?=[_/?#]|$)/i);
+    var coordMatch = String(urlStr).match(GC_URL_COORD_INFO_RE);
     return coordMatch ? coordMatch[1].toUpperCase() : null;
   }
 
@@ -2347,7 +2506,7 @@
   function getGcCodeFromDraftItem(itemEl) {
     if (!itemEl) return null;
     var attrCode = itemEl.getAttribute('code');
-    if (attrCode && /^GC[A-Z0-9]{1,9}$/i.test(attrCode.trim())) {
+    if (attrCode && GC_CODE_EXACT_CI_RE.test(attrCode.trim())) {
       return attrCode.trim().toUpperCase();
     }
     var composeLink = queryFirst(SELECTORS.composeLink, itemEl);
@@ -2670,12 +2829,12 @@
       raw.geocacheCode ||
       raw.cacheCode ||
       (raw.geocache && (raw.geocache.referenceCode || raw.geocache.code)) ||
-      (typeof raw.referenceCode === 'string' && /^GC[A-Z0-9]{1,9}$/i.test(raw.referenceCode) ? raw.referenceCode : '') ||
-      (typeof raw.code === 'string' && /^GC[A-Z0-9]{1,9}$/i.test(raw.code) ? raw.code : '');
+      (typeof raw.referenceCode === 'string' && GC_CODE_EXACT_CI_RE.test(raw.referenceCode) ? raw.referenceCode : '') ||
+      (typeof raw.code === 'string' && GC_CODE_EXACT_CI_RE.test(raw.code) ? raw.code : '');
 
     if (!codeCandidate) return null;
     var code = String(codeCandidate).trim().toUpperCase();
-    if (!/^GC[A-Z0-9]{1,9}$/.test(code)) return null;
+    if (!GC_CODE_EXACT_RE.test(code)) return null;
 
     var guid = String(
       raw.guid ||
@@ -3080,7 +3239,7 @@
         if (pEl.closest('.draft-actions, .draft-meta, .draft-header')) continue;
         var pt = (pEl.innerText || pEl.textContent || '').trim();
         if (!pt) continue;
-        if (/^GC[A-Z0-9]{1,9}$/i.test(pt)) continue;
+        if (GC_CODE_EXACT_CI_RE.test(pt)) continue;
         if (/^(\d{4}-\d{2}-\d{2}|\d{1,2}[./]\d{1,2}[./]\d{4})/.test(pt) && pt.length < 30) continue;
         parts.push(pt);
       }
