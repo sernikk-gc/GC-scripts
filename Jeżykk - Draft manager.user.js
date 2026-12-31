@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jeżykk - Draft manager
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      3.7.4
+// @version      4.0.2
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       Jeżykk
 // @icon         https://draft.geopyra.pl/favicon.svg?v=jezykk1
@@ -9,11 +9,7 @@
 // @downloadURL  https://github.com/sernikk-gc/GC-scripts/raw/refs/heads/main/Je%C5%BCykk%20-%20Draft%20manager.user.js
 // @match        https://draft.geopyra.pl/*
 // @include      /^https:\/\/ais-(?:dev|pre)-[a-z0-9.-]+\.run\.app\/.*$/
-// @match        https://www.geocaching.com/account/drafts*
-// @match        https://www.geocaching.com/live/geocache/*
-// @match        https://www.geocaching.com/geocache/*
-// @match        https://www.geocaching.com/live/log/*
-// @match        https://www.geocaching.com/seek/log.aspx*
+// @match        https://www.geocaching.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
@@ -36,13 +32,14 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '3.7.4';
+  var SCRIPT_VERSION = '4.0.2';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
   var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
   var STUDIO_HOSTS = ['draft.geopyra.pl'];
   var LAST_STUDIO_ORIGIN_KEY = 'jezykk_last_studio_origin_v1';
   var STUDIO_WINDOW_NAME = 'jezykk_draft_manager';
+  var PUBLISH_POPUP_WINDOW_NAME = 'jezykk_gc_publish';
 
   // Centralne wyrażenia regularne dla kodów GC (do 9 znaków po prefiksie GC)
   var GC_CODE_EXACT_RE = /^GC[A-Z0-9]{1,9}$/;
@@ -52,12 +49,43 @@
   var GC_URL_GEOCACHE_RE = /\/(?:live\/)?geocache\/(GC[A-Z0-9]{1,9})(?=[_/?#]|$)/i;
   var GC_URL_COORD_INFO_RE = /coord\.info\/(GC[A-Z0-9]{1,9})(?=[_/?#]|$)/i;
 
-  // Klucze kolejki i Favów (kompatybilne z GC-scripts v2.x)
+  // Klucze kolejki i Favów (kompatybilne z GC-scripts v2.x+)
   var QUEUE_KEY = 'gc_auto_post_queue_v1';
   var FAILED_KEY = 'gc_auto_post_failed_v1';
   var ACTIVE_KEY = 'gc_auto_post_active_v1';
   var ACTIVE_STEP_URL_KEY = 'gc_auto_post_active_step_url_v1';
   var LAST_ADVANCE_AT_KEY = 'gc_auto_post_last_advance_at_v1';
+
+  // Klucze Trybu Maraton 500+, zdalnego statusu/sterowania i izolacji okna (v4.0+)
+  var QUEUE_PAUSED_KEY = 'gc_auto_post_paused_v1';
+  var QUEUE_TOTAL_KEY = 'gc_auto_post_total_v1';
+  var QUEUE_COMPLETED_KEY = 'gc_auto_post_completed_v1';
+  var QUEUE_CONSECUTIVE_ERRORS_KEY = 'gc_auto_post_consecutive_errors_v1';
+  var QUEUE_COOLDOWN_UNTIL_KEY = 'gc_auto_post_cooldown_until_v1';
+  var QUEUE_OPTIONS_KEY = 'gc_auto_post_options_v1';
+  var QUEUE_STATUS_KEY = 'geodraft_bridge_queue_status_v1';
+  var QUEUE_CONTROL_KEY = 'geodraft_bridge_queue_control_v1';
+  var REPLACE_DELETED_BUNDLE_KEY = 'geodraft_bridge_replace_deleted_v1';
+  var AUTO_STARTED_BUNDLE_KEY = 'geodraft_bridge_auto_started_v1';
+  var QUEUE_RUNNER_TOKEN_KEY = 'gc_auto_post_runner_token_v1';
+  var QUEUE_RUNNER_MODE_KEY = 'gc_auto_post_runner_mode_v1';
+  var QUEUE_LAUNCHED_AT_KEY = 'gc_auto_post_launched_at_v1';
+  var QUEUE_HEARTBEAT_KEY = 'gc_auto_post_heartbeat_v1';
+  var QUEUE_POSTED_URLS_KEY = 'gc_auto_post_posted_urls_v1';
+
+  var RUNNER_SESSION_STORAGE_KEY = 'jezykk_gc_runner_token_v1';
+  var RUNNER_STEP_ATTEMPTS_SESSION_KEY = 'jezykk_gc_step_attempts_v1';
+  var RUNNER_URL_PARAM = 'jezykk_runner';
+  var RUNNER_WINDOW_NAME_PREFIX = 'jezykk_gc_runner:';
+  var RUNNER_HEARTBEAT_INTERVAL_MS = 2500;
+  var RUNNER_HEARTBEAT_STALE_MS = 30000;
+  var RUNNER_LAUNCH_CLAIM_TTL_MS = 75000;
+
+  var DEFAULT_QUEUE_OPTIONS = {
+    skipFailedItems: true,
+    cooldownEvery: 40,
+    cooldownSeconds: 40
+  };
 
   var FAVS_KEY = 'gc_auto_post_favs_v1';
   var FAV_AWARDED_KEY = 'gc_auto_post_fav_awarded_v1';
@@ -81,6 +109,7 @@
   var EVT_REQUEST = 'geodraft-bridge:request';
   var EVT_RESPONSE = 'geodraft-bridge:response';
   var EVT_INCOMING_DRAFTS = 'geodraft-bridge:incoming-drafts';
+  var EVT_QUEUE_STATUS = 'geodraft-bridge:queue-status';
 
   function isAllowedStudioHost(hostname) {
     var h = String(hostname || '').toLowerCase();
@@ -171,10 +200,141 @@
     }
   }
 
+  function normalizeQueueOptions(raw) {
+    var src = raw && typeof raw === 'object' ? raw : {};
+    var skipFailed =
+      typeof src.skipFailedItems === 'boolean'
+        ? src.skipFailedItems
+        : DEFAULT_QUEUE_OPTIONS.skipFailedItems;
+    var everyNum = Number(src.cooldownEvery);
+    var cooldownEvery =
+      isFinite(everyNum) && everyNum >= 0
+        ? Math.min(500, Math.floor(everyNum))
+        : DEFAULT_QUEUE_OPTIONS.cooldownEvery;
+    var secNum = Number(src.cooldownSeconds);
+    var cooldownSeconds =
+      isFinite(secNum) && secNum >= 0
+        ? Math.min(300, Math.floor(secNum))
+        : DEFAULT_QUEUE_OPTIONS.cooldownSeconds;
+    return {
+      skipFailedItems: skipFailed,
+      cooldownEvery: cooldownEvery,
+      cooldownSeconds: cooldownSeconds
+    };
+  }
+
+  function shouldAutoStartQueue(manifest) {
+    if (!manifest || typeof manifest !== 'object') return false;
+    if (manifest.autoPublish === true || manifest.autoStart === true) return true;
+    if (
+      manifest.queueOptions &&
+      typeof manifest.queueOptions === 'object' &&
+      (manifest.queueOptions.autoPublish === true || manifest.queueOptions.autoStart === true)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function buildIdleQueueStatus() {
+    return {
+      state: 'idle',
+      total: 0,
+      completed: 0,
+      failed: 0,
+      failedItems: [],
+      updatedAt: Date.now()
+    };
+  }
+
+  function readQueueStatusSync() {
+    try {
+      var parsed = safeParse(GM_getValue(QUEUE_STATUS_KEY, ''));
+      if (parsed && typeof parsed === 'object' && typeof parsed.state === 'string') {
+        return parsed;
+      }
+    } catch (e) {
+      // ignore
+    }
+    return buildIdleQueueStatus();
+  }
+
+  async function readQueueStatusAsync() {
+    try {
+      var parsed = safeParse(await gmGetAsync(QUEUE_STATUS_KEY, ''));
+      if (parsed && typeof parsed === 'object' && typeof parsed.state === 'string') {
+        return parsed;
+      }
+    } catch (e) {
+      // ignore
+    }
+    return buildIdleQueueStatus();
+  }
+
+  function generateRunnerToken() {
+    return 'jr_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+  }
+
+  function appendRunnerTokenToUrl(urlStr, token) {
+    if (!urlStr || !token) return urlStr;
+    try {
+      var u = new URL(urlStr);
+      u.searchParams.set(RUNNER_URL_PARAM, token);
+      return u.href;
+    } catch (e) {
+      var sep = urlStr.indexOf('?') === -1 ? '?' : '&';
+      return urlStr + sep + encodeURIComponent(RUNNER_URL_PARAM) + '=' + encodeURIComponent(token);
+    }
+  }
+
+  function extractGcFromUrlShared(urlStr) {
+    if (!urlStr) return null;
+    var match = String(urlStr).match(GC_URL_GEOCACHE_RE);
+    if (match) return match[1].toUpperCase();
+    try {
+      var u = new URL(urlStr, 'https://www.geocaching.com');
+      var param = u.searchParams.get('gc');
+      if (param && GC_CODE_EXACT_CI_RE.test(param.trim())) {
+        return param.trim().toUpperCase();
+      }
+      var ref = u.searchParams.get('referrer') || u.searchParams.get('ReturnUrl') || u.searchParams.get('returnUrl');
+      if (ref) {
+        var refMatch = String(ref).match(GC_URL_GEOCACHE_RE);
+        if (refMatch) return refMatch[1].toUpperCase();
+      }
+    } catch (e) {
+      // ignore
+    }
+    var coordMatch = String(urlStr).match(GC_URL_COORD_INFO_RE);
+    return coordMatch ? coordMatch[1].toUpperCase() : null;
+  }
+
+  function writeQueueStatus(patch) {
+    var base = readQueueStatusSync();
+    var next = Object.assign({}, base, patch || {}, { updatedAt: Date.now() });
+    if (!Array.isArray(next.failedItems)) next.failedItems = [];
+    var serialized = JSON.stringify(next);
+    try {
+      GM_setValue(QUEUE_STATUS_KEY, serialized);
+    } catch (e) {
+      // ignore sync fallback error
+    }
+    try {
+      gmSetAsync(QUEUE_STATUS_KEY, serialized);
+    } catch (e2) {
+      // ignore async fallback error
+    }
+    return next;
+  }
+
   // =========================================================================
   // CZĘŚĆ 1: APLIKACJA JEŻYKK (auto-wykrywanie domeny i dwukierunkowy mostek)
   // =========================================================================
   if (isStudioHost) {
+    var activePublishPopupRef = null;
+    var lastLaunchWantsPopup = true;
+    var studioWatchdogTimer = null;
+
     // Wyczyść ewentualny stary, wygasły adres testowy z pamięci skryptu
     try {
       GM_deleteValue(LAST_STUDIO_ORIGIN_KEY);
@@ -210,11 +370,210 @@
               'photos',
               'auto-post-queue',
               'gc-to-studio',
-              'cache-info'
+              'cache-info',
+              'replace-drafts',
+              'popup-launch',
+              'queue-status',
+              'queue-control',
+              'marathon-mode',
+              'auto-publish',
+              'window-isolation',
+              'skip-item'
             ]
           })
         })
       );
+    };
+
+    var dispatchQueueStatusEvent = function (statusObj) {
+      if (!statusObj || typeof statusObj !== 'object') return;
+      try {
+        document.dispatchEvent(
+          new CustomEvent(EVT_QUEUE_STATUS, {
+            detail: JSON.stringify(statusObj)
+          })
+        );
+      } catch (e) {
+        // ignore dispatch errors
+      }
+    };
+
+    var isTrackedRunnerDead = function () {
+      if (activePublishPopupRef) {
+        try {
+          return Boolean(activePublishPopupRef.closed);
+        } catch (e) {
+          return false;
+        }
+      }
+      var lastHb = Number(GM_getValue(QUEUE_HEARTBEAT_KEY, 0)) || 0;
+      if (lastHb > 0 && Date.now() - lastHb > RUNNER_HEARTBEAT_STALE_MS) {
+        return true;
+      }
+      return false;
+    };
+
+    var checkStudioRunnerHealthSync = function () {
+      var st = readQueueStatusSync();
+      var isQueueActive = Boolean(GM_getValue(ACTIVE_KEY, false));
+      var isQueuePaused = Boolean(GM_getValue(QUEUE_PAUSED_KEY, false));
+      var popupClosedNow = false;
+
+      if (activePublishPopupRef) {
+        try {
+          popupClosedNow = Boolean(activePublishPopupRef.closed);
+        } catch (e) {
+          popupClosedNow = false;
+        }
+        if (popupClosedNow) {
+          activePublishPopupRef = null;
+        }
+      }
+
+      if (popupClosedNow) {
+        if (isQueueActive && !isQueuePaused) {
+          var closedReason = 'Okno publikacji Geocaching.com zostało zamknięte.';
+          try { GM_setValue(QUEUE_PAUSED_KEY, true); } catch (e) {}
+          gmSetAsync(QUEUE_PAUSED_KEY, true);
+          var pausedOnClose = writeQueueStatus({
+            state: 'paused',
+            lastError: closedReason,
+            message: 'Okno publikacji Geocaching.com zostało zamknięte — kliknij „Wznów”, aby otworzyć je ponownie i kontynuować kolejkę.'
+          });
+          dispatchQueueStatusEvent(pausedOnClose);
+          return pausedOnClose;
+        }
+        if (!isQueueActive && (st.state === 'uploading' || st.state === 'deleting-old')) {
+          var preCloseMsg = 'Okno Geocaching.com zostało zamknięte przed uruchomieniem publikacji.';
+          var errOnClose = writeQueueStatus({
+            state: 'error',
+            lastError: preCloseMsg,
+            message: preCloseMsg
+          });
+          dispatchQueueStatusEvent(errOnClose);
+          return errOnClose;
+        }
+      }
+
+      if (isQueueActive && !isQueuePaused && (st.state === 'running' || st.state === 'cooldown')) {
+        var lastHb = Number(GM_getValue(QUEUE_HEARTBEAT_KEY, 0)) || 0;
+        var cooldownUntil = Number(GM_getValue(QUEUE_COOLDOWN_UNTIL_KEY, 0)) || 0;
+        var staleLimit = cooldownUntil > Date.now()
+          ? Math.max(RUNNER_HEARTBEAT_STALE_MS, cooldownUntil - Date.now() + 15000)
+          : RUNNER_HEARTBEAT_STALE_MS;
+        if (lastHb > 0 && Date.now() - lastHb > staleLimit) {
+          var staleReason = 'Brak odpowiedzi z okna publikacji Geocaching.com (okno lub karta mogły zostać zamknięte).';
+          try { GM_setValue(QUEUE_PAUSED_KEY, true); } catch (e2) {}
+          gmSetAsync(QUEUE_PAUSED_KEY, true);
+          var pausedOnStale = writeQueueStatus({
+            state: 'paused',
+            lastError: staleReason,
+            message: 'Okno publikacji Geocaching.com przestało odpowiadać — kliknij „Wznów”, aby otworzyć je ponownie i kontynuować kolejkę.'
+          });
+          dispatchQueueStatusEvent(pausedOnStale);
+          return pausedOnStale;
+        }
+      }
+
+      return st;
+    };
+
+    var scheduleStudioWatchdog = function () {
+      if (studioWatchdogTimer) return;
+      studioWatchdogTimer = setTimeout(function () {
+        studioWatchdogTimer = null;
+        var st = checkStudioRunnerHealthSync();
+        var isQueueActive = Boolean(GM_getValue(ACTIVE_KEY, false));
+        if (
+          activePublishPopupRef ||
+          (isQueueActive && (st.state === 'running' || st.state === 'cooldown'))
+        ) {
+          scheduleStudioWatchdog();
+        }
+      }, 1500);
+      if (studioWatchdogTimer && typeof studioWatchdogTimer.unref === 'function') {
+        studioWatchdogTimer.unref();
+      }
+    };
+
+    var openRunnerTargetWindow = function (targetUrl, wantsPopup) {
+      var runnerToken = generateRunnerToken();
+      var nowTs = Date.now();
+      var tokenizedUrl = appendRunnerTokenToUrl(targetUrl, runnerToken);
+      var openedMode = 'tab';
+      var popupBlocked = false;
+      var openedPopup = null;
+
+      lastLaunchWantsPopup = Boolean(wantsPopup);
+
+      if (wantsPopup) {
+        if (typeof window.open === 'function') {
+          try {
+            openedPopup = window.open(
+              tokenizedUrl,
+              PUBLISH_POPUP_WINDOW_NAME,
+              'popup=yes,width=1180,height=860,resizable=yes,scrollbars=yes'
+            );
+          } catch (popErr) {
+            openedPopup = null;
+          }
+        }
+
+        if (!openedPopup || openedPopup.closed || typeof openedPopup.closed === 'undefined') {
+          popupBlocked = true;
+          openedMode = 'tab-fallback';
+          activePublishPopupRef = null;
+        } else {
+          openedMode = 'popup';
+          activePublishPopupRef = openedPopup;
+          try {
+            openedPopup.focus();
+          } catch (focusErr) {
+            // ignore focus error
+          }
+        }
+      } else {
+        activePublishPopupRef = null;
+      }
+
+      if (openedMode !== 'popup') {
+        if (typeof GM_openInTab === 'function') {
+          GM_openInTab(tokenizedUrl, { active: true, insert: true, setParent: true });
+        } else if (typeof window.open === 'function') {
+          window.open(tokenizedUrl, '_blank', 'noopener');
+        }
+      }
+
+      try {
+        GM_setValue(QUEUE_RUNNER_TOKEN_KEY, runnerToken);
+        GM_setValue(QUEUE_RUNNER_MODE_KEY, openedMode === 'popup' ? 'popup' : 'tab');
+        GM_setValue(QUEUE_LAUNCHED_AT_KEY, nowTs);
+        GM_setValue(QUEUE_HEARTBEAT_KEY, nowTs);
+      } catch (e) {}
+      gmSetAsync(QUEUE_RUNNER_TOKEN_KEY, runnerToken);
+      gmSetAsync(QUEUE_RUNNER_MODE_KEY, openedMode === 'popup' ? 'popup' : 'tab');
+      gmSetAsync(QUEUE_LAUNCHED_AT_KEY, nowTs);
+      gmSetAsync(QUEUE_HEARTBEAT_KEY, nowTs);
+
+      scheduleStudioWatchdog();
+
+      return {
+        runnerToken: runnerToken,
+        openedMode: openedMode,
+        popupBlocked: popupBlocked
+      };
+    };
+
+    var notifyQueueStatusIfPresent = async function () {
+      try {
+        checkStudioRunnerHealthSync();
+        var st = await readQueueStatusAsync();
+        if (st && st.state && st.state !== 'idle') {
+          dispatchQueueStatusEvent(st);
+        }
+      } catch (e) {
+        // ignore
+      }
     };
 
     var notifyIncomingDraftsIfPending = async function () {
@@ -245,15 +604,18 @@
     document.addEventListener(EVT_PING, function () {
       announceReady();
       notifyIncomingDraftsIfPending();
+      notifyQueueStatusIfPresent();
     });
 
     window.addEventListener('focus', function () {
       notifyIncomingDraftsIfPending();
+      notifyQueueStatusIfPresent();
     });
 
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden) {
         notifyIncomingDraftsIfPending();
+        notifyQueueStatusIfPresent();
       }
     });
 
@@ -272,6 +634,16 @@
           }
         });
       } catch (e) {
+        // ignore listener errors
+      }
+      try {
+        GM_addValueChangeListener(QUEUE_STATUS_KEY, function (_name, _oldVal, newVal) {
+          var parsedStatus = safeParse(newVal);
+          if (parsedStatus && typeof parsedStatus.state === 'string') {
+            dispatchQueueStatusEvent(parsedStatus);
+          }
+        });
+      } catch (e2) {
         // ignore listener errors
       }
     }
@@ -1239,9 +1611,22 @@
             });
           });
 
+          var normalizedQueueOpts = normalizeQueueOptions(manifest.queueOptions);
+
           await gmSetAsync(MANIFEST_KEY, JSON.stringify(manifest));
           await gmSetAsync(PHOTO_DONE_CODES_KEY, JSON.stringify([]));
           await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
+          await gmSetAsync(REPLACE_DELETED_BUNDLE_KEY, '');
+          await gmSetAsync(AUTO_STARTED_BUNDLE_KEY, '');
+          await gmSetAsync(QUEUE_OPTIONS_KEY, JSON.stringify(normalizedQueueOpts));
+          try {
+            GM_setValue(VISITS_INJECTED_BUNDLE_KEY, '');
+            GM_setValue(REPLACE_DELETED_BUNDLE_KEY, '');
+            GM_setValue(AUTO_STARTED_BUNDLE_KEY, '');
+            GM_setValue(QUEUE_OPTIONS_KEY, JSON.stringify(normalizedQueueOpts));
+          } catch (e) {
+            // ignore sync fallback error
+          }
 
           // Automatyczna synchronizacja listy Favów do kolejki GC-scripts
           var syncedFavs = Array.isArray(manifest.favoriteCodes) ? manifest.favoriteCodes : [];
@@ -1257,13 +1642,32 @@
           await gmSetAsync(PHOTO_UPLOADED_KEY, []);
           await gmSetAsync(PHOTO_FAILED_KEY, []);
 
+          var initialState = manifest.replaceExistingDrafts ? 'deleting-old' : 'uploading';
+          var initialStatus = writeQueueStatus({
+            state: initialState,
+            bundleId: manifest.bundleId || '',
+            total: Number(manifest.draftCount) || 0,
+            completed: 0,
+            failed: 0,
+            failedItems: [],
+            currentCode: '',
+            cooldownUntil: 0,
+            etaSeconds: 0,
+            message: manifest.replaceExistingDrafts
+              ? 'Oczekiwanie na stronę Geocaching.com — usunięcie starych draftów i wgranie paczki…'
+              : 'Oczekiwanie na stronę Geocaching.com — wgrywanie paczki…',
+            lastError: null
+          });
+          dispatchQueueStatusEvent(initialStatus);
+
           await cleanupOldPhotos(activeKeys);
           reply(req.requestId, true, { bundleId: manifest.bundleId, favCount: syncedFavs.length });
           return;
         }
 
         if (req.action === 'launch') {
-          var rawLaunchUrl = (req.payload && typeof req.payload.url === 'string' && req.payload.url) || 'https://www.geocaching.com/account/drafts';
+          var launchPayload = req.payload || {};
+          var rawLaunchUrl = (typeof launchPayload.url === 'string' && launchPayload.url) || 'https://www.geocaching.com/account/drafts';
           var safeLaunchUrl = 'https://www.geocaching.com/account/drafts';
           try {
             var parsedLaunch = new URL(rawLaunchUrl);
@@ -1277,19 +1681,237 @@
           } catch (e) {
             safeLaunchUrl = 'https://www.geocaching.com/account/drafts';
           }
-          if (typeof GM_openInTab === 'function') {
-            GM_openInTab(safeLaunchUrl, { active: true, insert: true, setParent: true });
-          } else {
-            window.open(safeLaunchUrl, '_blank', 'noopener');
+
+          var launchRes = openRunnerTargetWindow(safeLaunchUrl, launchPayload.openInPopup === true);
+          var openedMode = launchRes.openedMode;
+          var popupBlocked = launchRes.popupBlocked;
+
+          if (openedMode === 'tab-fallback') {
+            var fallbackNote =
+              'Przeglądarka zablokowała osobne okno — otwarto zwykłą kartę (zezwolenie na wyskakujące okna dla draft.geopyra.pl umożliwi otwieranie osobnego okna następnym razem).';
+            var prevStatus = await readQueueStatusAsync();
+            var prevMsg = typeof prevStatus.message === 'string' ? prevStatus.message.trim() : '';
+            var combinedMsg =
+              prevMsg && prevMsg.indexOf('zablokowała osobne okno') === -1
+                ? prevMsg + ' ' + fallbackNote
+                : prevMsg || fallbackNote;
+            var fallbackStatus = writeQueueStatus({ message: combinedMsg });
+            dispatchQueueStatusEvent(fallbackStatus);
           }
-          reply(req.requestId, true, { opened: true });
+
+          reply(req.requestId, true, {
+            launched: true,
+            opened: true,
+            mode: openedMode,
+            popupBlocked: popupBlocked,
+            runnerToken: launchRes.runnerToken
+          });
+          return;
+        }
+
+        if (req.action === 'get-queue-status') {
+          checkStudioRunnerHealthSync();
+          var currentQueueStatus = await readQueueStatusAsync();
+          reply(req.requestId, true, currentQueueStatus);
+          return;
+        }
+
+        if (req.action === 'control-queue') {
+          var cmd = req.payload && typeof req.payload.command === 'string' ? req.payload.command.trim() : '';
+          var validCommands = ['pause', 'resume', 'stop', 'skip-cooldown', 'skip-item', 'dismiss'];
+          if (validCommands.indexOf(cmd) === -1) {
+            throw new Error('Nieprawidłowa komenda sterowania kolejką: ' + cmd);
+          }
+
+          var updatedStatus = await readQueueStatusAsync();
+          var reopenedWindowOnControl = false;
+
+          if (cmd === 'pause') {
+            await gmSetAsync(QUEUE_PAUSED_KEY, true);
+            try { GM_setValue(QUEUE_PAUSED_KEY, true); } catch (e) {}
+            if (updatedStatus.state === 'running' || updatedStatus.state === 'cooldown') {
+              updatedStatus = writeQueueStatus({
+                state: 'paused',
+                message: 'Kolejka wstrzymana z aplikacji Jeżykk.'
+              });
+            }
+          } else if (cmd === 'resume') {
+            await gmSetAsync(QUEUE_PAUSED_KEY, false);
+            await gmSetAsync(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+            try {
+              GM_setValue(QUEUE_PAUSED_KEY, false);
+              GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+            } catch (e) {}
+
+            var remainingForResume = GM_getValue(QUEUE_KEY, []);
+            if (
+              Boolean(GM_getValue(ACTIVE_KEY, false)) &&
+              Array.isArray(remainingForResume) &&
+              remainingForResume.length > 0 &&
+              isTrackedRunnerDead()
+            ) {
+              openRunnerTargetWindow(remainingForResume[0], lastLaunchWantsPopup);
+              reopenedWindowOnControl = true;
+              updatedStatus = writeQueueStatus({
+                state: 'running',
+                currentCode: extractGcFromUrlShared(remainingForResume[0]) || updatedStatus.currentCode || '',
+                lastError: null,
+                message: 'Otwarto ponownie okno Geocaching.com i wznowiono publikację…'
+              });
+            } else if (updatedStatus.state === 'paused') {
+              updatedStatus = writeQueueStatus({
+                state: 'running',
+                lastError: null,
+                message: 'Wznawianie publikacji…'
+              });
+              scheduleStudioWatchdog();
+            }
+          } else if (cmd === 'skip-cooldown') {
+            await gmSetAsync(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+            try { GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0); } catch (e) {}
+            if (updatedStatus.state === 'cooldown') {
+              updatedStatus = writeQueueStatus({
+                state: 'running',
+                cooldownUntil: 0,
+                message: 'Pominięto przerwę anty-limitową.'
+              });
+            }
+          } else if (cmd === 'skip-item') {
+            await gmSetAsync(QUEUE_PAUSED_KEY, false);
+            await gmSetAsync(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+            await gmSetAsync(ACTIVE_STEP_URL_KEY, '');
+            try {
+              GM_setValue(QUEUE_PAUSED_KEY, false);
+              GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+              GM_setValue(ACTIVE_STEP_URL_KEY, '');
+            } catch (e) {}
+
+            var queueForSkip = GM_getValue(QUEUE_KEY, []);
+            if (
+              Boolean(GM_getValue(ACTIVE_KEY, false)) &&
+              Array.isArray(queueForSkip) &&
+              queueForSkip.length > 0 &&
+              isTrackedRunnerDead()
+            ) {
+              var skippedUrl = queueForSkip[0];
+              var skippedCode = extractGcFromUrlShared(skippedUrl) || updatedStatus.currentCode || '?';
+              var failedNow = GM_getValue(FAILED_KEY, []);
+              if (!Array.isArray(failedNow)) failedNow = [];
+              var alreadyRecorded = failedNow.some(function (f) { return f && f.url === skippedUrl; });
+              if (!alreadyRecorded) {
+                failedNow.push({
+                  code: skippedCode,
+                  url: skippedUrl,
+                  reason: 'Pominięto ręcznie z aplikacji Jeżykk',
+                  error: 'Pominięto ręcznie z aplikacji Jeżykk',
+                  at: new Date().toISOString()
+                });
+                try { GM_setValue(FAILED_KEY, failedNow); } catch (e2) {}
+                await gmSetAsync(FAILED_KEY, failedNow);
+              }
+
+              var nextQueueAfterSkip = queueForSkip.slice(1);
+              try { GM_setValue(QUEUE_KEY, nextQueueAfterSkip); } catch (e3) {}
+              await gmSetAsync(QUEUE_KEY, nextQueueAfterSkip);
+
+              var mappedFailedItems = failedNow.map(function (f) {
+                return {
+                  code: (f && (f.code || extractGcFromUrlShared(f.url))) || '?',
+                  reason: (f && (f.reason || f.error)) || 'Pominięto'
+                };
+              });
+
+              if (nextQueueAfterSkip.length > 0) {
+                openRunnerTargetWindow(nextQueueAfterSkip[0], lastLaunchWantsPopup);
+                reopenedWindowOnControl = true;
+                updatedStatus = writeQueueStatus({
+                  state: 'running',
+                  currentCode: extractGcFromUrlShared(nextQueueAfterSkip[0]) || '',
+                  failed: mappedFailedItems.length,
+                  failedItems: mappedFailedItems,
+                  lastError: null,
+                  message: 'Pominięto ' + skippedCode + ' — wznowiono publikację w oknie Geocaching.com…'
+                });
+              } else {
+                var doneCount = Number(GM_getValue(QUEUE_COMPLETED_KEY, 0)) || 0;
+                var totalCount = Number(GM_getValue(QUEUE_TOTAL_KEY, 0)) || (doneCount + mappedFailedItems.length);
+                await gmSetAsync(ACTIVE_KEY, false);
+                await gmSetAsync(QUEUE_RUNNER_TOKEN_KEY, '');
+                await gmSetAsync(QUEUE_HEARTBEAT_KEY, 0);
+                try {
+                  GM_setValue(ACTIVE_KEY, false);
+                  GM_setValue(QUEUE_RUNNER_TOKEN_KEY, '');
+                  GM_setValue(QUEUE_HEARTBEAT_KEY, 0);
+                } catch (e4) {}
+                updatedStatus = writeQueueStatus({
+                  state: 'completed',
+                  total: totalCount,
+                  completed: doneCount,
+                  failed: mappedFailedItems.length,
+                  failedItems: mappedFailedItems,
+                  currentCode: '',
+                  cooldownUntil: 0,
+                  etaSeconds: 0,
+                  lastError: mappedFailedItems.length > 0 ? mappedFailedItems[0].reason : null,
+                  message: 'Kolejka zakończona z pominiętymi wpisami (' + doneCount + '/' + totalCount + ', błędów: ' + mappedFailedItems.length + ').'
+                });
+              }
+            } else {
+              updatedStatus = writeQueueStatus({
+                state: 'running',
+                message: 'Pomijanie bieżącego draftu…'
+              });
+              scheduleStudioWatchdog();
+            }
+          } else if (cmd === 'stop') {
+            activePublishPopupRef = null;
+            await gmSetAsync(ACTIVE_KEY, false);
+            await gmSetAsync(QUEUE_PAUSED_KEY, false);
+            await gmSetAsync(ACTIVE_STEP_URL_KEY, '');
+            await gmSetAsync(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+            await gmSetAsync(QUEUE_RUNNER_TOKEN_KEY, '');
+            await gmSetAsync(QUEUE_HEARTBEAT_KEY, 0);
+            await gmSetAsync(QUEUE_POSTED_URLS_KEY, []);
+            try {
+              GM_setValue(ACTIVE_KEY, false);
+              GM_setValue(QUEUE_PAUSED_KEY, false);
+              GM_setValue(ACTIVE_STEP_URL_KEY, '');
+              GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+              GM_setValue(QUEUE_RUNNER_TOKEN_KEY, '');
+              GM_setValue(QUEUE_HEARTBEAT_KEY, 0);
+              GM_setValue(QUEUE_POSTED_URLS_KEY, []);
+            } catch (e) {}
+            updatedStatus = writeQueueStatus({
+              state: 'idle',
+              cooldownUntil: 0,
+              etaSeconds: 0,
+              message: 'Kolejka zatrzymana z aplikacji Jeżykk.'
+            });
+          } else if (cmd === 'dismiss') {
+            updatedStatus = writeQueueStatus(buildIdleQueueStatus());
+          }
+
+          if (!reopenedWindowOnControl) {
+            var controlPayload = JSON.stringify({ command: cmd, at: Date.now() });
+            await gmSetAsync(QUEUE_CONTROL_KEY, controlPayload);
+            try { GM_setValue(QUEUE_CONTROL_KEY, controlPayload); } catch (e) {}
+          }
+          dispatchQueueStatusEvent(updatedStatus);
+          reply(req.requestId, true, { command: cmd, status: updatedStatus, reopenedWindow: reopenedWindowOnControl });
           return;
         }
 
         if (req.action === 'clear') {
+          activePublishPopupRef = null;
           await gmDeleteAsync(MANIFEST_KEY);
           await gmDeleteAsync(PHOTO_DONE_CODES_KEY);
           await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
+          await gmSetAsync(REPLACE_DELETED_BUNDLE_KEY, '');
+          await gmSetAsync(AUTO_STARTED_BUNDLE_KEY, '');
+          await gmSetAsync(QUEUE_RUNNER_TOKEN_KEY, '');
+          await gmSetAsync(QUEUE_HEARTBEAT_KEY, 0);
+          await gmSetAsync(QUEUE_POSTED_URLS_KEY, []);
+          await gmSetAsync(QUEUE_OPTIONS_KEY, JSON.stringify(DEFAULT_QUEUE_OPTIONS));
           await gmSetAsync(FAVS_KEY, []);
           await gmSetAsync(FAV_AWARDED_KEY, []);
           await gmSetAsync(FAV_FAILED_KEY, []);
@@ -1298,6 +1920,8 @@
           await gmSetAsync(PHOTO_FAILED_KEY, []);
           await cleanupOldPhotos(new Set());
           clearCacheInfoStore();
+          var clearedStatus = writeQueueStatus(buildIdleQueueStatus());
+          dispatchQueueStatusEvent(clearedStatus);
           reply(req.requestId, true, { cleared: true });
           return;
         }
@@ -1372,11 +1996,287 @@
   var bridgeBannerStatusText = '';
   var bridgeBannerDismissed = false;
   var bridgeAutoUploadStarted = false;
+  var bridgeUploadBusyCount = 0;
   var activeManifestCache = null;
   var activeFavsCache = null;
   var hadDraftItemsOnPage = false;
   var isAutoClearingEmpty = false;
   var studioWindowRef = null;
+  var localRunnerToken = '';
+  var memoryStepAttempts = {};
+  var runnerHeartbeatTimer = null;
+  var isWaitingInPauseLoop = false;
+
+  function isBridgeUploadBusy() {
+    return bridgeUploadBusyCount > 0;
+  }
+
+  function getLocalRunnerToken() {
+    if (localRunnerToken) return localRunnerToken;
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        var stored = window.sessionStorage.getItem(RUNNER_SESSION_STORAGE_KEY);
+        if (stored) {
+          localRunnerToken = String(stored);
+          return localRunnerToken;
+        }
+      }
+    } catch (e) {
+      // ignore sessionStorage errors
+    }
+    return '';
+  }
+
+  function setLocalRunnerIdentity(token) {
+    if (!token) return;
+    localRunnerToken = String(token);
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        window.sessionStorage.setItem(RUNNER_SESSION_STORAGE_KEY, localRunnerToken);
+      }
+    } catch (e) {
+      // ignore sessionStorage errors
+    }
+    try {
+      if (typeof window !== 'undefined' && String(window.name || '') !== PUBLISH_POPUP_WINDOW_NAME) {
+        window.name = RUNNER_WINDOW_NAME_PREFIX + localRunnerToken;
+      }
+    } catch (e2) {
+      // ignore window.name errors
+    }
+  }
+
+  function consumeRunnerTokenFromUrl() {
+    try {
+      var searchStr = (typeof location !== 'undefined' && location.search) ? String(location.search) : '';
+      if (searchStr && searchStr.indexOf(RUNNER_URL_PARAM + '=') !== -1) {
+        var parsedUrl = new URL(location.href);
+        var urlToken = parsedUrl.searchParams.get(RUNNER_URL_PARAM);
+        if (urlToken) {
+          setLocalRunnerIdentity(urlToken.trim());
+          parsedUrl.searchParams.delete(RUNNER_URL_PARAM);
+          if (typeof window !== 'undefined' && window.history && typeof window.history.replaceState === 'function') {
+            var cleanHref = parsedUrl.pathname + (parsedUrl.search || '') + (parsedUrl.hash || '');
+            window.history.replaceState(null, '', cleanHref);
+          }
+          return;
+        }
+      }
+    } catch (e) {
+      // ignore URL parse / history errors
+    }
+
+    try {
+      var winName = typeof window !== 'undefined' ? String(window.name || '') : '';
+      if (winName === PUBLISH_POPUP_WINDOW_NAME) {
+        var existingSess = getLocalRunnerToken();
+        var globalToken = String(GM_getValue(QUEUE_RUNNER_TOKEN_KEY, '') || '');
+        if (!existingSess && globalToken && GM_getValue(QUEUE_RUNNER_MODE_KEY, '') === 'popup') {
+          setLocalRunnerIdentity(globalToken);
+        }
+      } else if (winName.indexOf(RUNNER_WINDOW_NAME_PREFIX) === 0) {
+        var fromName = winName.slice(RUNNER_WINDOW_NAME_PREFIX.length);
+        if (fromName && !getLocalRunnerToken()) {
+          setLocalRunnerIdentity(fromName);
+        }
+      }
+    } catch (e2) {
+      // ignore
+    }
+  }
+
+  function touchRunnerHeartbeat() {
+    try {
+      GM_setValue(QUEUE_HEARTBEAT_KEY, Date.now());
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  function claimQueueRunnerForCurrentTab(preferredToken) {
+    var currentGlobal = String(GM_getValue(QUEUE_RUNNER_TOKEN_KEY, '') || '');
+    var currentLocal = getLocalRunnerToken();
+    var token =
+      preferredToken ||
+      (currentLocal && currentLocal === currentGlobal ? currentLocal : '') ||
+      generateRunnerToken();
+    setLocalRunnerIdentity(token);
+    var winName = '';
+    try { winName = String(window.name || ''); } catch (e) {}
+    var mode = winName === PUBLISH_POPUP_WINDOW_NAME ? 'popup' : 'tab';
+    GM_setValue(QUEUE_RUNNER_TOKEN_KEY, token);
+    GM_setValue(QUEUE_RUNNER_MODE_KEY, mode);
+    GM_setValue(QUEUE_LAUNCHED_AT_KEY, Date.now());
+    touchRunnerHeartbeat();
+    return token;
+  }
+
+  function stopRunnerHeartbeatLoop() {
+    if (runnerHeartbeatTimer) {
+      clearInterval(runnerHeartbeatTimer);
+      runnerHeartbeatTimer = null;
+    }
+  }
+
+  function releaseQueueRunnerFromCurrentTab(clearGlobal) {
+    stopRunnerHeartbeatLoop();
+    var prevLocal = getLocalRunnerToken();
+    localRunnerToken = '';
+    memoryStepAttempts = {};
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        window.sessionStorage.removeItem(RUNNER_SESSION_STORAGE_KEY);
+        window.sessionStorage.removeItem(RUNNER_STEP_ATTEMPTS_SESSION_KEY);
+      }
+    } catch (e) {}
+    try {
+      if (typeof window !== 'undefined' && String(window.name || '').indexOf(RUNNER_WINDOW_NAME_PREFIX) === 0) {
+        window.name = '';
+      }
+    } catch (e2) {}
+    if (clearGlobal) {
+      var globalToken = String(GM_getValue(QUEUE_RUNNER_TOKEN_KEY, '') || '');
+      if (!prevLocal || !globalToken || globalToken === prevLocal) {
+        GM_setValue(QUEUE_RUNNER_TOKEN_KEY, '');
+        GM_setValue(QUEUE_HEARTBEAT_KEY, 0);
+      }
+    }
+  }
+
+  function isThisTabQueueRunner() {
+    var activeToken = String(GM_getValue(QUEUE_RUNNER_TOKEN_KEY, '') || '');
+    var winName = '';
+    try {
+      winName = typeof window !== 'undefined' ? String(window.name || '') : '';
+    } catch (e) {}
+
+    if (!activeToken) {
+      // Fallback wyłącznie dla nazwanego okna popup przy aktualizacji w locie ze starszej wersji
+      return winName === PUBLISH_POPUP_WINDOW_NAME;
+    }
+
+    var hasValidWindowName =
+      winName === PUBLISH_POPUP_WINDOW_NAME ||
+      winName === RUNNER_WINDOW_NAME_PREFIX + activeToken;
+
+    var hasSessionStorage = false;
+    var sessToken = '';
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        hasSessionStorage = true;
+        sessToken = String(window.sessionStorage.getItem(RUNNER_SESSION_STORAGE_KEY) || '');
+      }
+    } catch (e2) {
+      hasSessionStorage = false;
+    }
+
+    if (hasSessionStorage) {
+      if (sessToken === activeToken && hasValidWindowName) {
+        return true;
+      }
+      if (!sessToken && winName === PUBLISH_POPUP_WINDOW_NAME && GM_getValue(QUEUE_RUNNER_MODE_KEY, '') === 'popup') {
+        setLocalRunnerIdentity(activeToken);
+        return true;
+      }
+      return false;
+    }
+
+    return Boolean(hasValidWindowName || localRunnerToken === activeToken);
+  }
+
+  function canThisTabRunAutoUploadBridge() {
+    if (isThisTabQueueRunner()) return true;
+    var activeToken = String(GM_getValue(QUEUE_RUNNER_TOKEN_KEY, '') || '');
+    if (!activeToken) {
+      claimQueueRunnerForCurrentTab();
+      return true;
+    }
+    if (GM_getValue(ACTIVE_KEY, false)) {
+      return false;
+    }
+    var launchedAt = Number(GM_getValue(QUEUE_LAUNCHED_AT_KEY, 0)) || 0;
+    var lastHb = Number(GM_getValue(QUEUE_HEARTBEAT_KEY, 0)) || 0;
+    var freshest = Math.max(launchedAt, lastHb);
+    if (freshest > 0 && Date.now() - freshest < RUNNER_LAUNCH_CLAIM_TTL_MS) {
+      return false;
+    }
+    claimQueueRunnerForCurrentTab();
+    return true;
+  }
+
+  function readStepAttemptsMap() {
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        var raw = window.sessionStorage.getItem(RUNNER_STEP_ATTEMPTS_SESSION_KEY);
+        var parsed = safeParse(raw);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch (e) {}
+    return Object.assign({}, memoryStepAttempts);
+  }
+
+  function writeStepAttemptsMap(mapObj) {
+    memoryStepAttempts = Object.assign({}, mapObj || {});
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        window.sessionStorage.setItem(RUNNER_STEP_ATTEMPTS_SESSION_KEY, JSON.stringify(memoryStepAttempts));
+      }
+    } catch (e) {}
+  }
+
+  function getStepAttemptCount(attemptKey) {
+    if (!attemptKey) return 0;
+    var mapObj = readStepAttemptsMap();
+    return Number(mapObj[attemptKey]) || 0;
+  }
+
+  function incStepAttemptCount(attemptKey) {
+    if (!attemptKey) return 1;
+    var mapObj = readStepAttemptsMap();
+    var next = (Number(mapObj[attemptKey]) || 0) + 1;
+    mapObj[attemptKey] = next;
+    writeStepAttemptsMap(mapObj);
+    return next;
+  }
+
+  function clearStepAttemptCountsForUrl(urlStr) {
+    if (!urlStr) return;
+    var mapObj = readStepAttemptsMap();
+    var prefixes = ['5xx:', 'rl:', 'bounce:'];
+    var changed = false;
+    for (var i = 0; i < prefixes.length; i++) {
+      var k = prefixes[i] + urlStr;
+      if (Object.prototype.hasOwnProperty.call(mapObj, k)) {
+        delete mapObj[k];
+        changed = true;
+      }
+    }
+    if (changed) writeStepAttemptsMap(mapObj);
+  }
+
+  function getPostedQueueUrlsSet() {
+    var list = GM_getValue(QUEUE_POSTED_URLS_KEY, []);
+    return new Set(Array.isArray(list) ? list : []);
+  }
+
+  function isQueueUrlAlreadyPosted(urlStr) {
+    if (!urlStr) return false;
+    return getPostedQueueUrlsSet().has(urlStr);
+  }
+
+  function pruneAlreadyPostedFromQueue() {
+    var currentQueue = GM_getValue(QUEUE_KEY, []);
+    if (!Array.isArray(currentQueue) || !currentQueue.length) return [];
+    var postedSet = getPostedQueueUrlsSet();
+    if (postedSet.size === 0) return currentQueue;
+    var filtered = currentQueue.filter(function (u) { return !postedSet.has(u); });
+    if (filtered.length !== currentQueue.length) {
+      GM_setValue(QUEUE_KEY, filtered);
+    }
+    return filtered;
+  }
+
+  consumeRunnerTokenFromUrl();
 
   function randInt(min, max) {
     return Math.floor(Math.random() * (max - min + 1)) + min;
@@ -1568,6 +2468,13 @@
     await gmDeleteAsync(MANIFEST_KEY);
     await gmDeleteAsync(PHOTO_DONE_CODES_KEY);
     await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
+    await gmSetAsync(REPLACE_DELETED_BUNDLE_KEY, '');
+    await gmSetAsync(AUTO_STARTED_BUNDLE_KEY, '');
+    try {
+      GM_setValue(VISITS_INJECTED_BUNDLE_KEY, '');
+      GM_setValue(REPLACE_DELETED_BUNDLE_KEY, '');
+      GM_setValue(AUTO_STARTED_BUNDLE_KEY, '');
+    } catch (e) {}
     await gmSetAsync(FAVS_KEY, []);
     await gmSetAsync(FAV_AWARDED_KEY, []);
     await gmSetAsync(FAV_FAILED_KEY, []);
@@ -1687,11 +2594,11 @@
         var addedDrafts = currentCount > prevDraftCount ? (currentCount - prevDraftCount) : 0;
 
         if (hasNewAlert || (addedDrafts > 0 && elapsed > 600)) {
-          finish({ alertText: alertText, addedDrafts: addedDrafts, timedOut: false });
+          finish({ alertText: hasNewAlert ? alertText : '', addedDrafts: addedDrafts, timedOut: false });
           return;
         }
         if (elapsed >= (timeoutMs || 9000)) {
-          finish({ alertText: alertText, addedDrafts: addedDrafts, timedOut: true });
+          finish({ alertText: hasNewAlert ? alertText : '', addedDrafts: addedDrafts, timedOut: true });
         }
       }
 
@@ -1817,36 +2724,46 @@
   }
 
   async function injectVisitsFile() {
-    var manifest = await loadManifestAsync();
-    if (!manifest || !manifest.visitsText) {
-      return { ok: false, reason: 'Brak oczekujacej paczki z Jezykk.' };
+    bridgeUploadBusyCount += 1;
+    try {
+      var manifest = await loadManifestAsync();
+      if (!manifest || !manifest.visitsText) {
+        return { ok: false, reason: 'Brak oczekujacej paczki z Jezykk.' };
+      }
+      var input = await waitForVisitsFileInput(5000);
+      if (!input) {
+        return { ok: false, reason: 'Nie znaleziono pola input#fileUpload na stronie draftow.' };
+      }
+
+      var prevDraftCount = queryAllFirst(SELECTORS.draftItem).length;
+      if (prevDraftCount === 0) {
+        hadDraftItemsOnPage = false;
+      }
+      var prevAlertText = getAlertContainerText();
+
+      var file = createTextFile(manifest.visitsText, manifest.fileName || 'geocache_visits.txt');
+      setInputFiles(input, [file]);
+
+      if (manifest.bundleId) {
+        await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, manifest.bundleId);
+        try { GM_setValue(VISITS_INJECTED_BUNDLE_KEY, manifest.bundleId); } catch (e) {}
+      }
+
+      // Geocaching.com na /account/drafts automatycznie wysyla plik AJAX-em po zdarzeniu change na #fileUpload
+      var feedbackTimeoutMs = Math.max(12000, Math.min(35000, (Number(manifest.draftCount) || 0) * 65));
+      var feedback = await waitForDraftsUploadFeedback(prevDraftCount, prevAlertText, feedbackTimeoutMs);
+
+      return {
+        ok: true,
+        fileName: file.name,
+        draftCount: manifest.draftCount,
+        alertText: feedback.alertText,
+        addedDrafts: feedback.addedDrafts,
+        timedOut: feedback.timedOut
+      };
+    } finally {
+      bridgeUploadBusyCount = Math.max(0, bridgeUploadBusyCount - 1);
     }
-    var input = await waitForVisitsFileInput(5000);
-    if (!input) {
-      return { ok: false, reason: 'Nie znaleziono pola input#fileUpload na stronie draftow.' };
-    }
-
-    var prevDraftCount = queryAllFirst(SELECTORS.draftItem).length;
-    var prevAlertText = getAlertContainerText();
-
-    var file = createTextFile(manifest.visitsText, manifest.fileName || 'geocache_visits.txt');
-    setInputFiles(input, [file]);
-
-    if (manifest.bundleId) {
-      await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, manifest.bundleId);
-    }
-
-    // Geocaching.com na /account/drafts automatycznie wysyla plik AJAX-em po zdarzeniu change na #fileUpload
-    var feedback = await waitForDraftsUploadFeedback(prevDraftCount, prevAlertText, 9000);
-
-    return {
-      ok: true,
-      fileName: file.name,
-      draftCount: manifest.draftCount,
-      alertText: feedback.alertText,
-      addedDrafts: feedback.addedDrafts,
-      timedOut: feedback.timedOut
-    };
   }
 
   function recordPhotoUploaded(gcCode, count) {
@@ -1961,20 +2878,7 @@
   }
 
   function extractGcFromUrl(urlStr) {
-    if (!urlStr) return null;
-    var match = String(urlStr).match(GC_URL_GEOCACHE_RE);
-    if (match) return match[1].toUpperCase();
-    try {
-      var u = new URL(urlStr, window.location.origin);
-      var param = u.searchParams.get('gc');
-      if (param && GC_CODE_EXACT_CI_RE.test(param.trim())) {
-        return param.trim().toUpperCase();
-      }
-    } catch (e) {
-      // ignore
-    }
-    var coordMatch = String(urlStr).match(GC_URL_COORD_INFO_RE);
-    return coordMatch ? coordMatch[1].toUpperCase() : null;
+    return extractGcFromUrlShared(urlStr);
   }
 
   function getCurrentComposeGcCode() {
@@ -2086,6 +2990,80 @@
     }
   }
 
+  var initialDocumentTitle = typeof document !== 'undefined' ? document.title : '';
+
+  function getActiveQueueOptions() {
+    var raw = GM_getValue(QUEUE_OPTIONS_KEY, '');
+    return normalizeQueueOptions(safeParse(raw));
+  }
+
+  function getFailedItemsForStatus() {
+    var rawFailed = GM_getValue(FAILED_KEY, []);
+    if (!Array.isArray(rawFailed)) return [];
+    return rawFailed.map(function (item) {
+      return {
+        code: (item && (item.code || extractGcFromUrl(item.url))) || '?',
+        reason: (item && (item.reason || item.error)) || 'Nieznany błąd'
+      };
+    });
+  }
+
+  function estimateEtaSeconds(remainingCount, opts) {
+    var rem = Math.max(0, Number(remainingCount) || 0);
+    if (rem <= 0) return 0;
+    var perLogSec = 8;
+    var cooldowns = 0;
+    if (opts && opts.cooldownEvery > 0 && opts.cooldownSeconds > 0 && rem > opts.cooldownEvery) {
+      cooldowns = Math.floor((rem - 1) / opts.cooldownEvery) * opts.cooldownSeconds;
+    }
+    return rem * perLogSec + cooldowns;
+  }
+
+  function formatEtaLabel(etaSec) {
+    var s = Math.max(0, Math.round(Number(etaSec) || 0));
+    if (s < 60) return '~' + s + ' s';
+    var mins = Math.round(s / 60);
+    if (mins < 60) return '~' + mins + ' min';
+    var h = Math.floor(mins / 60);
+    var m = mins % 60;
+    return '~' + h + ' h' + (m > 0 ? ' ' + m + ' min' : '');
+  }
+
+  function restoreDocumentTitle() {
+    try {
+      if (initialDocumentTitle && typeof document !== 'undefined') {
+        document.title = initialDocumentTitle;
+      }
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  function updateDocumentTitleForQueue(status) {
+    try {
+      if (typeof document === 'undefined' || !status) return;
+      if (!initialDocumentTitle && document.title) {
+        initialDocumentTitle = document.title;
+      }
+      var total = Number(status.total) || 0;
+      var done = Number(status.completed) || 0;
+      if (status.state === 'running') {
+        var codePart = status.currentCode ? ' ' + status.currentCode : '';
+        var etaPart = status.etaSeconds ? ' · ' + formatEtaLabel(status.etaSeconds) : '';
+        document.title = '[' + done + '/' + total + ']' + codePart + etaPart + ' — Jeżykk';
+      } else if (status.state === 'cooldown') {
+        var leftSec = Math.max(0, Math.ceil(((status.cooldownUntil || 0) - Date.now()) / 1000));
+        document.title = '[PRZERWA ' + leftSec + 's · ' + done + '/' + total + '] — Jeżykk';
+      } else if (status.state === 'paused') {
+        document.title = '[PAUZA ' + done + '/' + total + '] — Jeżykk';
+      } else {
+        restoreDocumentTitle();
+      }
+    } catch (e) {
+      // ignore
+    }
+  }
+
   function buildQueueSummaryMessage(headerText, options) {
     var opts = options || {};
     var favs = getFavList();
@@ -2094,8 +3072,28 @@
     var photoUploaded = GM_getValue(PHOTO_UPLOADED_KEY, []);
     var photoFailed = GM_getValue(PHOTO_FAILED_KEY, []);
     var remainingQueue = GM_getValue(QUEUE_KEY, []);
+    var failedItems = getFailedItemsForStatus();
+    var totalCount = Number(GM_getValue(QUEUE_TOTAL_KEY, 0)) || 0;
+    var completedCount = Number(GM_getValue(QUEUE_COMPLETED_KEY, 0)) || 0;
 
     var lines = [headerText];
+
+    if (totalCount > 0) {
+      lines.push('');
+      lines.push('Postęp: opublikowano ' + completedCount + ' / ' + totalCount + (failedItems.length > 0 ? ' (pominięto/błędy: ' + failedItems.length + ')' : ''));
+    }
+
+    if (failedItems.length > 0) {
+      lines.push('');
+      lines.push('--- Pominięte / błędne drafty (' + failedItems.length + ') ---');
+      failedItems.slice(0, 20).forEach(function (item) {
+        lines.push('• ' + item.code + ' - ' + item.reason);
+      });
+      if (failedItems.length > 20) {
+        lines.push('… oraz ' + (failedItems.length - 20) + ' więcej (pełna lista w konsoli i na stronie draftów).');
+      }
+      console.warn('[GC Drafts Auto] Lista pominiętych/błędnych draftów:', failedItems);
+    }
 
     if (favs.length > 0 || awarded.length > 0 || favFailed.length > 0) {
       lines.push('');
@@ -2143,21 +3141,61 @@
     return lines.join('\n');
   }
 
-  function stopQueue(reason) {
+  function stopQueue(reason, options) {
+    var opts = options || {};
     GM_setValue(ACTIVE_KEY, false);
+    GM_setValue(QUEUE_PAUSED_KEY, false);
     GM_setValue(ACTIVE_STEP_URL_KEY, '');
     GM_setValue(LAST_ADVANCE_AT_KEY, 0);
+    GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+    GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+    GM_setValue(QUEUE_POSTED_URLS_KEY, []);
+    releaseQueueRunnerFromCurrentTab(true);
+    var floatingPanel = document.getElementById('gc-queue-control-panel');
+    if (floatingPanel) floatingPanel.remove();
     var floating = document.getElementById('gc-stop-queue-btn');
     if (floating) floating.remove();
+    restoreDocumentTitle();
+    if (!opts.keepStatus) {
+      writeQueueStatus({
+        state: 'idle',
+        cooldownUntil: 0,
+        etaSeconds: 0,
+        message: reason || ''
+      });
+    }
     if (reason) console.warn('[GC Drafts Auto] Stopped:', reason);
   }
 
   async function finishQueueAndCleanup(headerText) {
-    var summary = buildQueueSummaryMessage(headerText);
-    stopQueue();
+    var totalCount = Number(GM_getValue(QUEUE_TOTAL_KEY, 0)) || 0;
+    var completedCount = Number(GM_getValue(QUEUE_COMPLETED_KEY, 0)) || 0;
+    var failedItems = getFailedItemsForStatus();
+    var finalHeader =
+      failedItems.length > 0
+        ? 'Kolejka zakończona z pominiętymi wpisami (' + completedCount + '/' + (totalCount || completedCount + failedItems.length) + ', błędów: ' + failedItems.length + ').'
+        : headerText;
+    var summary = buildQueueSummaryMessage(finalHeader);
+    stopQueue(null, { keepStatus: true });
     GM_setValue(QUEUE_KEY, []);
+    GM_setValue(FAILED_KEY, []);
+    GM_setValue(QUEUE_POSTED_URLS_KEY, []);
+    GM_setValue(QUEUE_TOTAL_KEY, 0);
+    GM_setValue(QUEUE_COMPLETED_KEY, 0);
     clearFavData();
     await clearBridgeBundle();
+    writeQueueStatus({
+      state: 'completed',
+      total: totalCount || completedCount + failedItems.length,
+      completed: completedCount,
+      failed: failedItems.length,
+      failedItems: failedItems,
+      currentCode: '',
+      cooldownUntil: 0,
+      etaSeconds: 0,
+      lastError: failedItems.length > 0 ? failedItems[0].reason : null,
+      message: finalHeader
+    });
     alert(summary);
   }
 
@@ -3823,6 +4861,128 @@
     return null;
   }
 
+  function classifyGcQueuePage() {
+    var pathname = String(location.pathname || '').toLowerCase();
+    var title = String((typeof document !== 'undefined' && document.title) || '').trim();
+    var bodyText = '';
+    try {
+      if (document.body) {
+        bodyText = String(document.body.innerText || document.body.textContent || '');
+      }
+    } catch (e) {}
+    var h1El = (typeof document !== 'undefined' && document.querySelector) ? document.querySelector('h1') : null;
+    var h1Text = h1El ? String(h1El.textContent || '').replace(/\s+/g, ' ').trim() : '';
+
+    // 1) Cloudflare / weryfikacja anty-botowa / CAPTCHA
+    var hasCfDom = Boolean(
+      typeof document !== 'undefined' &&
+      document.querySelector &&
+      document.querySelector(
+        '#challenge-running, #challenge-form, #cf-challenge-running, #cf-wrapper, .cf-error-details, iframe[src*="challenges.cloudflare.com"]'
+      )
+    );
+    if (
+      hasCfDom ||
+      /^(just a moment|attention required|chwileczk|cierpliwo)/i.test(title) ||
+      /attention required!?\s*\|\s*cloudflare/i.test(title)
+    ) {
+      return {
+        kind: 'cloudflare',
+        isProblem: true,
+        isGlobal: true,
+        reason: 'Wykryto weryfikację Cloudflare na Geocaching.com — przejdź weryfikację w oknie GC i kliknij „Wznów”.'
+      };
+    }
+
+    // 2) Wygasła sesja / strona logowania
+    var hasLoginForm = Boolean(
+      typeof document !== 'undefined' &&
+      document.querySelector &&
+      document.querySelector('form[action*="/account/signin" i], input#UsernameOrEmail, input[name="UsernameOrEmail"]')
+    );
+    if (
+      /^\/account\/(signin|login)\b|^\/login\b/i.test(pathname) ||
+      (hasLoginForm && !isComposePage())
+    ) {
+      return {
+        kind: 'auth-required',
+        isProblem: true,
+        isGlobal: true,
+        reason: 'Sesja Geocaching.com wygasła (wymagane logowanie) — zaloguj się w oknie GC i kliknij „Wznów”.'
+      };
+    }
+
+    // 3) HTTP 429 / Too Many Requests
+    if (
+      pathname.indexOf('/error/429') === 0 ||
+      /^(429\b|too many requests)/i.test(title) ||
+      (!isComposePage() && /\b429\b|too many requests/i.test(h1Text))
+    ) {
+      return {
+        kind: 'rate-limited',
+        isProblem: true,
+        isGlobal: true,
+        reason: 'Przekroczono limit zapytań Geocaching.com (HTTP 429).'
+      };
+    }
+
+    // 4) Strona 404 / DNF (draft już wysłany/usunięty albo nieistniejący kod GC)
+    if (
+      pathname.indexOf('/error/404') === 0 ||
+      /^dnf$/i.test(title) ||
+      /\berror\s*404\b/i.test(title) ||
+      /\berror\s*404\b/i.test(h1Text) ||
+      (pathname.indexOf('/error/') === 0 && /error\s*404|didn't find the page|nie znaleziono strony/i.test(bodyText))
+    ) {
+      return {
+        kind: 'not-found',
+        isProblem: true,
+        isGlobal: false,
+        reason: 'Błąd 404 na Geocaching.com (draft został już usunięty/wysłany lub skrytka nie istnieje).'
+      };
+    }
+
+    // 5) Błąd serwera GC (500 / 502 / 503 / inne /error/*)
+    if (
+      pathname.indexOf('/error/') === 0 ||
+      /\b(500|502|503|504)\b.*(error|unavailable|gateway)/i.test(title + ' ' + h1Text) ||
+      /\bserver error in\b|\binternal server error\b|\bservice unavailable\b/i.test(h1Text)
+    ) {
+      return {
+        kind: 'server-error',
+        isProblem: true,
+        isGlobal: false,
+        reason: 'Błąd serwera Geocaching.com (' + (h1Text || title || pathname) + ').'
+      };
+    }
+
+    // 6) Na /compose: sprawdź, czy zamiast formularza widnieje blokada skrytki lub brak draftu
+    if (isComposePage()) {
+      var hasPostBtn = Boolean(queryFirst(SELECTORS.postButton));
+      if (!hasPostBtn) {
+        if (/this cache has been locked|geocache is locked|skrytka została zablokowana|cannot be logged/i.test(bodyText)) {
+          return {
+            kind: 'locked-cache',
+            isProblem: true,
+            isGlobal: false,
+            reason: 'Skrytka jest zablokowana na Geocaching.com (brak możliwości dodania logu).'
+          };
+        }
+        if (/draft not found|draft does not exist|nie znaleziono draftu/i.test(bodyText)) {
+          return {
+            kind: 'not-found',
+            isProblem: true,
+            isGlobal: false,
+            reason: 'Draft nie istnieje już na Geocaching.com.'
+          };
+        }
+      }
+      return { kind: 'compose', isProblem: false, isGlobal: false, reason: '' };
+    }
+
+    return { kind: 'non-compose', isProblem: false, isGlobal: false, reason: '' };
+  }
+
   function waitForPostOutcome(successSelectors, errorSelectors, timeoutMs, preExistingAlerts) {
     return new Promise(function (resolve, reject) {
       var settled = false;
@@ -3843,6 +5003,11 @@
           return true;
         }
         if (!isComposePage() && location.pathname !== startPathname) {
+          var navPageClass = classifyGcQueuePage();
+          if (navPageClass.isProblem) {
+            finish(reject, new Error(navPageClass.reason || 'Geocaching.com przekierował na stronę błędu po kliknięciu Post.'));
+            return true;
+          }
           finish(resolve, 'redirected-away-from-compose');
           return true;
         }
@@ -3896,7 +5061,9 @@
     var stableChecksNeeded = opts.stableChecksNeeded || 2;
     var maxSteps = opts.maxSteps || 60;
 
-    if (document.documentElement.scrollHeight <= window.innerHeight + 20) {
+    var docScrollHeight = Number(document.documentElement && document.documentElement.scrollHeight) || 0;
+    var winInnerHeight = Number(window.innerHeight) || 0;
+    if (docScrollHeight <= winInnerHeight + 20) {
       return getDraftUrlsFromList();
     }
 
@@ -3944,21 +5111,44 @@
     var lastError = null;
 
     for (var attempt = 1; attempt <= maxRetries; attempt++) {
-      if (hasPostedBannerNow() || !isComposePage()) {
+      if (hasPostedBannerNow()) {
         console.log('[GC Drafts Auto] Log already posted.');
         return;
       }
+      if (!isComposePage()) {
+        var preCheckClass = classifyGcQueuePage();
+        if (preCheckClass.isProblem) {
+          throw new Error(preCheckClass.reason || 'Strona błędu zamiast formularza logu');
+        }
+        console.log('[GC Drafts Auto] Redirected away from compose to normal page.');
+        return;
+      }
+
+      var composeProblem = classifyGcQueuePage();
+      if (composeProblem.isProblem) {
+        throw new Error(composeProblem.reason);
+      }
 
       console.log('[GC Drafts Auto] Waiting for Post button (attempt ' + attempt + '/' + maxRetries + ')...');
-      var btn = await waitForStableEnabledButton(postButtonSelectors, TIMING.buttonTimeoutMs, 600);
+      var btn;
+      try {
+        btn = await waitForStableEnabledButton(postButtonSelectors, TIMING.buttonTimeoutMs, 600);
+      } catch (btnErr) {
+        var afterBtnTimeoutClass = classifyGcQueuePage();
+        if (afterBtnTimeoutClass.isProblem) {
+          throw new Error(afterBtnTimeoutClass.reason);
+        }
+        throw btnErr;
+      }
 
       var preExistingAlerts = collectAlertTexts(errorSelectors);
 
       await randomSleep(TIMING.beforeClick);
-      if (!GM_getValue(ACTIVE_KEY, false)) return;
+      if (!GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
       if (currentQueueUrl) {
         GM_setValue(ACTIVE_STEP_URL_KEY, currentQueueUrl);
       }
+      touchRunnerHeartbeat();
       console.log('[GC Drafts Auto] Clicking Post...');
       btn.click();
 
@@ -3972,8 +5162,17 @@
         console.log('[GC Drafts Auto] Log posted.');
         return;
       } catch (err) {
-        if (hasPostedBannerNow() || !isComposePage()) {
-          console.log('[GC Drafts Auto] Log posted (detected after timeout check).');
+        if (hasPostedBannerNow()) {
+          console.log('[GC Drafts Auto] Log posted (detected banner after timeout check).');
+          return;
+        }
+        if (!isComposePage()) {
+          var postCheckClass = classifyGcQueuePage();
+          if (postCheckClass.isProblem) {
+            GM_setValue(ACTIVE_STEP_URL_KEY, '');
+            throw new Error(postCheckClass.reason || err.message);
+          }
+          console.log('[GC Drafts Auto] Log posted (redirected to non-error page).');
           return;
         }
         GM_setValue(ACTIVE_STEP_URL_KEY, '');
@@ -3990,17 +5189,509 @@
     throw lastError || new Error('POST failed after retries');
   }
 
-  async function advanceQueueToNext(expectedUrl) {
+  var MAX_CONSECUTIVE_ERRORS = 3;
+  var queueControlListenerInstalled = false;
+  var skipCurrentPausedItemRequested = false;
+
+  function isGlobalBlockingError(errMessage) {
+    var msg = String(errMessage || '').toLowerCase();
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return true;
+    }
+    var pageClass = classifyGcQueuePage();
+    if (pageClass.isProblem && pageClass.isGlobal) {
+      return true;
+    }
+    if (
+      /\/account\/signin|\/login\b/i.test(location.pathname || '') ||
+      /cloudflare|just a moment|attention required|429|too many requests|rate.?limit|zaloguj|sign in|log in|session expired|sesja wygas|wymagane logowanie|network error|failed to fetch|offline/i.test(msg)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function recordQueueDraftFailure(urlStr, gcCode, reason) {
+    var failed = GM_getValue(FAILED_KEY, []);
+    if (!Array.isArray(failed)) failed = [];
+    var targetUrl = urlStr || location.href;
+    var code = gcCode || extractGcFromUrl(targetUrl) || '?';
+    var existingIdx = -1;
+    for (var i = 0; i < failed.length; i++) {
+      if (failed[i] && failed[i].url === targetUrl) {
+        existingIdx = i;
+        break;
+      }
+    }
+    var entry = {
+      code: code,
+      url: targetUrl,
+      reason: reason,
+      error: reason,
+      at: new Date().toISOString()
+    };
+    if (existingIdx !== -1) {
+      failed[existingIdx] = entry;
+    } else {
+      failed.push(entry);
+    }
+    GM_setValue(FAILED_KEY, failed);
+    return failed;
+  }
+
+  function buildLiveQueueStatusPayload(overrides) {
+    var queue = GM_getValue(QUEUE_KEY, []);
+    var opts = getActiveQueueOptions();
+    var total = Number(GM_getValue(QUEUE_TOTAL_KEY, 0)) || queue.length;
+    var completed = Number(GM_getValue(QUEUE_COMPLETED_KEY, 0)) || 0;
+    var failedItems = getFailedItemsForStatus();
+    var currentUrl = queue.length > 0 ? queue[0] : '';
+    var currentCode = extractGcFromUrl(currentUrl) || getCurrentComposeGcCode() || '';
+    var cooldownUntil = Number(GM_getValue(QUEUE_COOLDOWN_UNTIL_KEY, 0)) || 0;
+    var isPaused = Boolean(GM_getValue(QUEUE_PAUSED_KEY, false));
+    var isActive = Boolean(GM_getValue(ACTIVE_KEY, false));
+    var prevSaved = readQueueStatusSync();
+
+    var state = 'idle';
+    if (isActive) {
+      if (isPaused) {
+        state = 'paused';
+      } else if (cooldownUntil > Date.now()) {
+        state = 'cooldown';
+      } else {
+        state = 'running';
+      }
+    }
+
+    var base = {
+      state: state,
+      total: total,
+      completed: completed,
+      failed: failedItems.length,
+      failedItems: failedItems,
+      currentCode: currentCode,
+      cooldownUntil: cooldownUntil > Date.now() ? cooldownUntil : 0,
+      etaSeconds: estimateEtaSeconds(queue.length, opts),
+      lastError: isPaused ? (prevSaved.lastError || null) : null
+    };
+    return Object.assign(base, overrides || {});
+  }
+
+  function syncLiveQueueStatusAndUi(overrides) {
+    touchRunnerHeartbeat();
+    var payload = writeQueueStatus(buildLiveQueueStatusPayload(overrides));
+    updateDocumentTitleForQueue(payload);
+    renderQueueControlPanel(payload);
+    return payload;
+  }
+
+  function triggerImmediateResumeInRunner() {
+    var latestQueue = pruneAlreadyPostedFromQueue();
+    if (!latestQueue.length) {
+      finishQueueAndCleanup('Kolejka draftów zakończona. Lista FP i zdjęć została wyczyszczona.');
+      return;
+    }
+    clearStepAttemptCountsForUrl(latestQueue[0]);
+    GM_setValue(QUEUE_PAUSED_KEY, false);
+    GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+    syncLiveQueueStatusAndUi({
+      state: 'running',
+      currentCode: extractGcFromUrl(latestQueue[0]) || '',
+      lastError: null,
+      message: 'Wznowiono publikację…'
+    });
+    if (!isWaitingInPauseLoop) {
+      location.assign(latestQueue[0]);
+    }
+  }
+
+  function triggerImmediateSkipInRunner(reasonText) {
+    var latestQueue = pruneAlreadyPostedFromQueue();
+    if (latestQueue.length > 0) {
+      var skippedUrl = latestQueue[0];
+      var skippedCode = extractGcFromUrl(skippedUrl) || getCurrentComposeGcCode() || '?';
+      var existingFailed = GM_getValue(FAILED_KEY, []);
+      var hasUrl = Array.isArray(existingFailed) && existingFailed.some(function (f) { return f && f.url === skippedUrl; });
+      if (!hasUrl) {
+        recordQueueDraftFailure(skippedUrl, skippedCode, reasonText || 'Pominięto ręcznie przez użytkownika');
+      }
+      clearStepAttemptCountsForUrl(skippedUrl);
+    }
+    GM_setValue(QUEUE_PAUSED_KEY, false);
+    GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+    if (isWaitingInPauseLoop) {
+      skipCurrentPausedItemRequested = true;
+    } else if (latestQueue.length > 0) {
+      advanceQueueToNext(latestQueue[0], { skipped: true });
+    } else {
+      finishQueueAndCleanup('Kolejka draftów zakończona. Lista FP i zdjęć została wyczyszczona.');
+    }
+  }
+
+  function renderQueueControlPanel(statusOverride) {
+    if (!GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) {
+      var existingGone = document.getElementById('gc-queue-control-panel');
+      if (existingGone) existingGone.remove();
+      return;
+    }
+    if (!document.body) return;
+
+    var status = statusOverride || buildLiveQueueStatusPayload();
+    var panel = document.getElementById('gc-queue-control-panel');
+    if (!panel || !panel.isConnected) {
+      panel = document.createElement('div');
+      panel.id = 'gc-queue-control-panel';
+      panel.style.cssText = [
+        'position:fixed',
+        'bottom:16px',
+        'right:16px',
+        'z-index:999999',
+        'display:flex',
+        'flex-direction:column',
+        'gap:8px',
+        'min-width:265px',
+        'max-width:360px',
+        'padding:11px 13px',
+        'background:#1C1917',
+        'color:#FAF8F4',
+        'border:1px solid #44403C',
+        'border-radius:10px',
+        'font-family:system-ui,-apple-system,sans-serif',
+        'font-size:12px',
+        'box-shadow:0 8px 24px rgba(0,0,0,0.34)'
+      ].join(';');
+
+      var headerEl = document.createElement('div');
+      headerEl.id = 'gc-qcp-header';
+      headerEl.style.cssText = 'font-weight:700;font-size:13px;display:flex;justify-content:space-between;align-items:center;gap:8px;';
+
+      var progressTrack = document.createElement('div');
+      progressTrack.id = 'gc-qcp-progress-track';
+      progressTrack.style.cssText = 'width:100%;height:6px;background:#44403C;border-radius:999px;overflow:hidden;';
+
+      var progressFill = document.createElement('div');
+      progressFill.id = 'gc-qcp-progress-fill';
+      progressFill.style.cssText = 'height:100%;width:0%;background:#16A34A;border-radius:999px;transition:width 0.25s ease;';
+      progressTrack.appendChild(progressFill);
+
+      var subEl = document.createElement('div');
+      subEl.id = 'gc-qcp-sub';
+      subEl.style.cssText = 'color:#D6D3D1;font-size:11px;line-height:1.4;word-break:break-word;';
+
+      var btnRow = document.createElement('div');
+      btnRow.id = 'gc-qcp-actions';
+      btnRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;margin-top:2px;';
+
+      var pauseBtn = document.createElement('button');
+      pauseBtn.id = 'gc-qcp-pause-btn';
+      pauseBtn.type = 'button';
+      pauseBtn.style.cssText = 'padding:5px 10px;border-radius:6px;border:1px solid #57534E;background:#292524;color:#FAF8F4;cursor:pointer;font-size:12px;font-weight:600;';
+      pauseBtn.addEventListener('click', function () {
+        var pausedNow = Boolean(GM_getValue(QUEUE_PAUSED_KEY, false));
+        if (pausedNow) {
+          triggerImmediateResumeInRunner();
+        } else {
+          GM_setValue(QUEUE_PAUSED_KEY, true);
+          syncLiveQueueStatusAndUi({ state: 'paused', message: 'Kolejka wstrzymana ręcznie.' });
+        }
+      });
+
+      var skipCooldownBtn = document.createElement('button');
+      skipCooldownBtn.id = 'gc-qcp-skip-cooldown-btn';
+      skipCooldownBtn.type = 'button';
+      skipCooldownBtn.textContent = '⏭ Pomiń przerwę';
+      skipCooldownBtn.style.cssText = 'display:none;padding:5px 10px;border-radius:6px;border:1px solid #94632D;background:#94632D;color:#fff;cursor:pointer;font-size:12px;font-weight:600;';
+      skipCooldownBtn.addEventListener('click', function () {
+        GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+        syncLiveQueueStatusAndUi({ state: 'running', cooldownUntil: 0, message: 'Pominięto przerwę anty-limitową.' });
+      });
+
+      var skipItemBtn = document.createElement('button');
+      skipItemBtn.id = 'gc-qcp-skip-item-btn';
+      skipItemBtn.type = 'button';
+      skipItemBtn.textContent = '⏭ Pomiń draft';
+      skipItemBtn.style.cssText = 'display:none;padding:5px 10px;border-radius:6px;border:1px solid #B45309;background:#B45309;color:#fff;cursor:pointer;font-size:12px;font-weight:600;';
+      skipItemBtn.addEventListener('click', function () {
+        triggerImmediateSkipInRunner('Pominięto ręcznie z panelu Geocaching.com');
+      });
+
+      var stopBtn = document.createElement('button');
+      stopBtn.id = 'gc-stop-queue-btn';
+      stopBtn.type = 'button';
+      stopBtn.textContent = '■ Stop';
+      stopBtn.style.cssText = 'padding:5px 10px;border-radius:6px;border:1px solid #991B1B;background:#B91C1C;color:#fff;cursor:pointer;font-size:12px;font-weight:600;margin-left:auto;';
+      stopBtn.addEventListener('click', function () {
+        var summary = buildQueueSummaryMessage('Kolejka zatrzymana ręcznie.', { includePending: true });
+        stopQueue('Stopped manually');
+        alert(summary);
+      });
+
+      btnRow.appendChild(pauseBtn);
+      btnRow.appendChild(skipCooldownBtn);
+      btnRow.appendChild(skipItemBtn);
+      btnRow.appendChild(stopBtn);
+
+      panel.appendChild(headerEl);
+      panel.appendChild(progressTrack);
+      panel.appendChild(subEl);
+      panel.appendChild(btnRow);
+      document.body.appendChild(panel);
+    }
+
+    var hEl = document.getElementById('gc-qcp-header');
+    var pFill = document.getElementById('gc-qcp-progress-fill');
+    var sEl = document.getElementById('gc-qcp-sub');
+    var pBtn = document.getElementById('gc-qcp-pause-btn');
+    var scBtn = document.getElementById('gc-qcp-skip-cooldown-btn');
+    var siBtn = document.getElementById('gc-qcp-skip-item-btn');
+
+    var done = Number(status.completed) || 0;
+    var failedCount = Number(status.failed) || 0;
+    var total = Math.max(Number(status.total) || 0, done + failedCount);
+    var etaText = status.etaSeconds ? formatEtaLabel(status.etaSeconds) : '';
+    var pageProblem = classifyGcQueuePage();
+
+    if (pFill) {
+      var pct = total > 0 ? Math.min(100, Math.round(((done + failedCount) / total) * 100)) : 0;
+      pFill.style.width = pct + '%';
+      pFill.style.background = status.state === 'paused'
+        ? '#D97706'
+        : status.state === 'cooldown'
+        ? '#94632D'
+        : '#16A34A';
+    }
+
+    if (hEl) {
+      var titlePrefix =
+        status.state === 'paused'
+          ? '⏸ Wstrzymano'
+          : status.state === 'cooldown'
+          ? '⏳ Przerwa anty-limitowa'
+          : '▶ Publikowanie';
+      hEl.textContent = titlePrefix + ' · ' + done + '/' + total + (failedCount > 0 ? ' (bł: ' + failedCount + ')' : '');
+    }
+    if (sEl) {
+      if (status.state === 'cooldown') {
+        var leftSec = Math.max(1, Math.ceil(((status.cooldownUntil || 0) - Date.now()) / 1000));
+        sEl.style.color = '#FDE68A';
+        sEl.textContent = 'Odpoczynek przed kolejnym logiem: ' + leftSec + ' s' + (etaText ? ' · pozostało ' + etaText : '');
+      } else if (status.state === 'paused') {
+        sEl.style.color = status.lastError ? '#FCD34D' : '#D6D3D1';
+        sEl.textContent = status.lastError
+          ? 'Powód: ' + status.lastError
+          : 'Kliknij „Wznów”, aby kontynuować kolejkę' + (status.currentCode ? ' (' + status.currentCode + ')' : '') + '.';
+      } else {
+        sEl.style.color = '#D6D3D1';
+        sEl.textContent =
+          (status.currentCode ? 'Bieżący: ' + status.currentCode : 'Przetwarzanie…') +
+          (etaText ? ' · szac. czas: ' + etaText : '');
+      }
+    }
+    if (pBtn) {
+      pBtn.textContent = status.state === 'paused' ? '▶ Wznów' : '⏸ Pauza';
+    }
+    if (scBtn) {
+      scBtn.style.display = status.state === 'cooldown' ? 'inline-block' : 'none';
+    }
+    if (siBtn) {
+      siBtn.style.display = (status.state === 'paused' || pageProblem.isProblem) ? 'inline-block' : 'none';
+    }
+  }
+
+  function startRunnerHeartbeatLoop() {
+    if (runnerHeartbeatTimer) return;
+    if (!GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
+    touchRunnerHeartbeat();
+    runnerHeartbeatTimer = setInterval(function () {
+      if (!GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) {
+        stopRunnerHeartbeatLoop();
+        var stalePanel = document.getElementById('gc-queue-control-panel');
+        if (stalePanel) stalePanel.remove();
+        return;
+      }
+      touchRunnerHeartbeat();
+      renderQueueControlPanel();
+    }, RUNNER_HEARTBEAT_INTERVAL_MS);
+    if (runnerHeartbeatTimer && typeof runnerHeartbeatTimer.unref === 'function') {
+      runnerHeartbeatTimer.unref();
+    }
+  }
+
+  function installQueueControlListener() {
+    if (queueControlListenerInstalled || typeof GM_addValueChangeListener !== 'function') return;
+    queueControlListenerInstalled = true;
+    try {
+      GM_addValueChangeListener(QUEUE_CONTROL_KEY, function (_name, _oldVal, newVal) {
+        var ctrl = safeParse(newVal);
+        if (!ctrl || !ctrl.command) return;
+        if (!isThisTabQueueRunner() && ctrl.command !== 'stop') {
+          return;
+        }
+        if (ctrl.command === 'stop') {
+          if (isThisTabQueueRunner()) {
+            stopQueue('Stopped remotely from Jeżykk');
+          } else {
+            var panel = document.getElementById('gc-queue-control-panel');
+            if (panel) panel.remove();
+          }
+        } else if (ctrl.command === 'pause') {
+          GM_setValue(QUEUE_PAUSED_KEY, true);
+          renderQueueControlPanel();
+        } else if (ctrl.command === 'resume') {
+          triggerImmediateResumeInRunner();
+        } else if (ctrl.command === 'skip-cooldown') {
+          GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+          renderQueueControlPanel();
+        } else if (ctrl.command === 'skip-item') {
+          triggerImmediateSkipInRunner('Pominięto ręcznie z aplikacji Jeżykk');
+        }
+      });
+    } catch (e) {
+      // ignore listener errors
+    }
+  }
+
+  async function waitWhilePausedOrCooldown(currentCode) {
+    var lastBroadcastAt = 0;
+    isWaitingInPauseLoop = true;
+    try {
+      while (GM_getValue(ACTIVE_KEY, false) && isThisTabQueueRunner()) {
+        if (skipCurrentPausedItemRequested) {
+          return { active: true, skipCurrent: true };
+        }
+
+        var isPaused = Boolean(GM_getValue(QUEUE_PAUSED_KEY, false));
+        var cooldownUntil = Number(GM_getValue(QUEUE_COOLDOWN_UNTIL_KEY, 0)) || 0;
+        var now = Date.now();
+
+        if (isPaused) {
+          if (now - lastBroadcastAt >= 1500) {
+            syncLiveQueueStatusAndUi({
+              state: 'paused',
+              currentCode: currentCode || ''
+            });
+            lastBroadcastAt = now;
+          } else {
+            touchRunnerHeartbeat();
+            renderQueueControlPanel();
+          }
+          await sleep(400);
+          continue;
+        }
+
+        if (cooldownUntil > now) {
+          if (now - lastBroadcastAt >= 1000) {
+            var leftSec = Math.max(1, Math.ceil((cooldownUntil - now) / 1000));
+            syncLiveQueueStatusAndUi({
+              state: 'cooldown',
+              currentCode: currentCode || '',
+              cooldownUntil: cooldownUntil,
+              message: 'Przerwa anty-limitowa: ' + leftSec + ' s…'
+            });
+            lastBroadcastAt = now;
+          } else {
+            touchRunnerHeartbeat();
+            renderQueueControlPanel();
+          }
+          await sleep(400);
+          continue;
+        }
+
+        if (cooldownUntil > 0) {
+          GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+        }
+        return { active: true, skipCurrent: false };
+      }
+      return { active: false, skipCurrent: false };
+    } finally {
+      isWaitingInPauseLoop = false;
+    }
+  }
+
+  function markQueueUrlCompletedImmediate(completedUrl) {
+    var queueOpts = getActiveQueueOptions();
     var currentQueue = GM_getValue(QUEUE_KEY, []);
+    if (!Array.isArray(currentQueue)) currentQueue = [];
+
+    var postedList = GM_getValue(QUEUE_POSTED_URLS_KEY, []);
+    if (!Array.isArray(postedList)) postedList = [];
+    var alreadyPosted = Boolean(completedUrl && postedList.indexOf(completedUrl) !== -1);
+    if (completedUrl && !alreadyPosted) {
+      postedList.push(completedUrl);
+      GM_setValue(QUEUE_POSTED_URLS_KEY, postedList);
+    }
+
     var remaining = currentQueue;
-    if (currentQueue.length > 0 && (!expectedUrl || currentQueue[0] === expectedUrl)) {
+    var removed = false;
+    if (completedUrl) {
+      var nextFiltered = currentQueue.filter(function (u) { return u !== completedUrl; });
+      if (nextFiltered.length !== currentQueue.length) {
+        remaining = nextFiltered;
+        GM_setValue(QUEUE_KEY, remaining);
+        removed = true;
+      }
+    } else if (currentQueue.length > 0) {
       remaining = currentQueue.slice(1);
       GM_setValue(QUEUE_KEY, remaining);
+      removed = true;
     }
+
     GM_setValue(ACTIVE_STEP_URL_KEY, '');
     GM_setValue(LAST_ADVANCE_AT_KEY, Date.now());
+    if (completedUrl) {
+      clearStepAttemptCountsForUrl(completedUrl);
+    }
 
+    var completed = Number(GM_getValue(QUEUE_COMPLETED_KEY, 0)) || 0;
+    if (!alreadyPosted && (removed || completedUrl)) {
+      completed += 1;
+      GM_setValue(QUEUE_COMPLETED_KEY, completed);
+      GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+
+      if (
+        remaining.length > 0 &&
+        queueOpts.cooldownEvery > 0 &&
+        queueOpts.cooldownSeconds > 0 &&
+        completed > 0 &&
+        completed % queueOpts.cooldownEvery === 0
+      ) {
+        var jitterSec = randInt(0, 10);
+        var pauseMs = (queueOpts.cooldownSeconds + jitterSec) * 1000;
+        GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, Date.now() + pauseMs);
+        console.log('[GC Drafts Auto] Batch cooldown triggered after ' + completed + ' logs (' + Math.round(pauseMs / 1000) + 's)');
+      }
+    }
+
+    return {
+      completed: completed,
+      remaining: remaining,
+      newlyCompleted: !alreadyPosted
+    };
+  }
+
+  async function navigateToNextRemainingOrFinish(options) {
+    var opts = options || {};
+    var remaining = pruneAlreadyPostedFromQueue();
     if (remaining.length > 0) {
+      var nextCode = extractGcFromUrl(remaining[0]) || '';
+      syncLiveQueueStatusAndUi({
+        currentCode: nextCode,
+        lastError: opts.keepLastError ? readQueueStatusSync().lastError : null,
+        message: opts.skipped
+          ? 'Pominięto błędny draft, przejście do ' + (nextCode || 'kolejnego') + '…'
+          : 'Przejście do kolejnego draftu: ' + (nextCode || '…')
+      });
+
+      var waitRes = await waitWhilePausedOrCooldown(nextCode);
+      if (!waitRes.active || !GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
+      if (waitRes.skipCurrent) {
+        skipCurrentPausedItemRequested = false;
+        recordQueueDraftFailure(remaining[0], nextCode, 'Pominięto ręcznie przez użytkownika');
+        await advanceQueueToNext(remaining[0], { skipped: true });
+        return;
+      }
+
+      GM_setValue(LAST_ADVANCE_AT_KEY, Date.now());
       console.log('[GC Drafts Auto] Navigating to next draft (' + remaining.length + ' left):', remaining[0]);
       location.assign(remaining[0]);
     } else {
@@ -4008,61 +5699,287 @@
     }
   }
 
+  async function advanceQueueToNext(expectedUrl, options) {
+    var opts = options || {};
+    if (opts.skipped) {
+      var currentQueue = GM_getValue(QUEUE_KEY, []);
+      if (Array.isArray(currentQueue) && currentQueue.length > 0) {
+        var remaining = expectedUrl
+          ? currentQueue.filter(function (u, idx) { return !(idx === 0 && u === expectedUrl) && u !== expectedUrl; })
+          : currentQueue.slice(1);
+        GM_setValue(QUEUE_KEY, remaining);
+      }
+      GM_setValue(ACTIVE_STEP_URL_KEY, '');
+      GM_setValue(LAST_ADVANCE_AT_KEY, Date.now());
+      if (expectedUrl) {
+        clearStepAttemptCountsForUrl(expectedUrl);
+      }
+      await navigateToNextRemainingOrFinish({ skipped: true, keepLastError: true });
+      return;
+    }
+
+    markQueueUrlCompletedImmediate(expectedUrl);
+    await navigateToNextRemainingOrFinish({ skipped: false });
+  }
+
+  async function pauseAndAwaitRecovery(currentQueueUrl, gcCode) {
+    var resumeWait = await waitWhilePausedOrCooldown(gcCode);
+    if (!resumeWait.active || !GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
+    if (resumeWait.skipCurrent) {
+      skipCurrentPausedItemRequested = false;
+      await advanceQueueToNext(currentQueueUrl, { skipped: true });
+    } else {
+      clearStepAttemptCountsForUrl(currentQueueUrl);
+      GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+      var latestQueue = pruneAlreadyPostedFromQueue();
+      var targetUrl = latestQueue.length > 0 ? latestQueue[0] : currentQueueUrl;
+      if (targetUrl) {
+        location.assign(targetUrl);
+      } else {
+        await finishQueueAndCleanup('Wszystkie drafty z kolejki zostały wysłane. Lista FP i zdjęć została wyczyszczona.');
+      }
+    }
+  }
+
+  async function handleQueueItemFailureDecision(currentQueueUrl, gcCode, reason, options) {
+    var opts = options || {};
+    GM_setValue(ACTIVE_STEP_URL_KEY, '');
+
+    // 1) Limit zapytań HTTP 429 (bez CAPTCHA): jedno automatyczne odczekanie 75 s, przy powtórce Pauza
+    if (opts.isRateLimited) {
+      var rlAttempt = incStepAttemptCount('rl:' + currentQueueUrl);
+      if (rlAttempt <= 1) {
+        var rlUntil = Date.now() + 75000;
+        GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, rlUntil);
+        syncLiveQueueStatusAndUi({
+          state: 'cooldown',
+          currentCode: gcCode,
+          cooldownUntil: rlUntil,
+          lastError: reason,
+          message: 'Limit zapytań GC (HTTP 429) — automatyczna przerwa 75 s przed ponowieniem ' + (gcCode || '') + '…'
+        });
+        var rlWait = await waitWhilePausedOrCooldown(gcCode);
+        if (!rlWait.active || !GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
+        if (rlWait.skipCurrent) {
+          skipCurrentPausedItemRequested = false;
+          recordQueueDraftFailure(currentQueueUrl, gcCode, reason);
+          await advanceQueueToNext(currentQueueUrl, { skipped: true });
+          return;
+        }
+        location.assign(currentQueueUrl);
+        return;
+      }
+      opts.forceGlobalPause = true;
+    }
+
+    // 2) Błąd globalny (wylogowanie / Cloudflare / offline / utrzymujący się 429): natychmiastowa PAUZA bez utraty draftu
+    if (opts.forceGlobalPause || isGlobalBlockingError(reason)) {
+      GM_setValue(QUEUE_PAUSED_KEY, true);
+      syncLiveQueueStatusAndUi({
+        state: 'paused',
+        currentCode: gcCode,
+        lastError: reason,
+        message: reason
+      });
+      await pauseAndAwaitRecovery(currentQueueUrl, gcCode);
+      return;
+    }
+
+    // 3) Chwilowy błąd serwera GC (5xx) lub odbicie spoza /compose: ograniczona liczba ponowień w sessionStorage
+    if (opts.isTransient) {
+      var maxRetries = opts.maxTransientRetries || 2;
+      var trKey = (opts.attemptPrefix || '5xx:') + currentQueueUrl;
+      var trAttempt = incStepAttemptCount(trKey);
+      if (trAttempt <= maxRetries) {
+        var retryDelayMs = 3500 * trAttempt;
+        syncLiveQueueStatusAndUi({
+          state: 'running',
+          currentCode: gcCode,
+          lastError: reason,
+          message: reason + ' — ponawianie próby (' + trAttempt + '/' + maxRetries + ')…'
+        });
+        await sleep(retryDelayMs);
+        if (!GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
+        if (GM_getValue(QUEUE_PAUSED_KEY, false)) {
+          await pauseAndAwaitRecovery(currentQueueUrl, gcCode);
+          return;
+        }
+        location.assign(currentQueueUrl);
+        return;
+      }
+    }
+
+    // 4) Błąd konkretnego draftu (404 / usunięty draft / zablokowana skrytka / wyczerpane ponowienia)
+    recordQueueDraftFailure(currentQueueUrl, gcCode, reason);
+    var consecutive = (Number(GM_getValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0)) || 0) + 1;
+    GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, consecutive);
+
+    var queueOpts = getActiveQueueOptions();
+    var shouldSkip = queueOpts.skipFailedItems && consecutive < MAX_CONSECUTIVE_ERRORS;
+
+    console.error('[GC Drafts Auto] Draft problem (' + gcCode + ', consecutive=' + consecutive + ', skip=' + shouldSkip + '):', reason);
+
+    if (shouldSkip) {
+      syncLiveQueueStatusAndUi({
+        currentCode: gcCode,
+        lastError: reason,
+        message: 'Pominięto ' + (gcCode || 'draft') + ' (' + reason + ') — kontynuacja kolejki…'
+      });
+      await sleep(1400);
+      if (!GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
+      await advanceQueueToNext(currentQueueUrl, { skipped: true });
+      return;
+    }
+
+    GM_setValue(QUEUE_PAUSED_KEY, true);
+    var pauseMsg =
+      consecutive >= MAX_CONSECUTIVE_ERRORS
+        ? 'Wstrzymano po ' + consecutive + ' błędach z rzędu (' + (gcCode || 'draft') + '): ' + reason
+        : 'Wstrzymano kolejkę na ' + (gcCode || 'drafcie') + ': ' + reason;
+    syncLiveQueueStatusAndUi({
+      state: 'paused',
+      currentCode: gcCode,
+      lastError: reason,
+      message: pauseMsg
+    });
+    await pauseAndAwaitRecovery(currentQueueUrl, gcCode);
+  }
+
   async function processQueueStep() {
     if (hasRunStep) return;
+    if (!GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
     hasRunStep = true;
 
-    if (!GM_getValue(ACTIVE_KEY, false)) return;
+    installQueueControlListener();
+    startRunnerHeartbeatLoop();
+    renderQueueControlPanel();
 
-    var queue = GM_getValue(QUEUE_KEY, []);
+    var queue = pruneAlreadyPostedFromQueue();
     if (!queue.length) {
       await finishQueueAndCleanup('Kolejka draftów zakończona. Lista FP i zdjęć została wyczyszczona.');
       return;
     }
 
-    await waitForWindowLoad();
+    if (!Number(GM_getValue(QUEUE_TOTAL_KEY, 0))) {
+      GM_setValue(QUEUE_TOTAL_KEY, queue.length);
+    }
 
-    // Jesli strona po publikacji przekierowala poza /compose (np. /live/geocache/GC.../log/..., /geocache/GC... lub /account/drafts)
+    await waitForWindowLoad();
+    if (!GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
+    renderQueueControlPanel();
+
+    queue = pruneAlreadyPostedFromQueue();
+    if (!queue.length) {
+      await finishQueueAndCleanup('Kolejka draftów zakończona. Lista FP i zdjęć została wyczyszczona.');
+      return;
+    }
+
+    var currentQueueUrl = queue[0];
+    var gcCode = getCurrentComposeGcCode() || extractGcFromUrl(currentQueueUrl) || '';
+    var pageClass = classifyGcQueuePage();
+
+    // Jeśli kolejka była już w stanie PAUZY (np. użytkownik odświeżył stronę błędu lub zalogował się ponownie na GC),
+    // utrzymaj panel sterowania i czekaj na kliknięcie "Wznów" lub "Pomiń draft".
+    if (GM_getValue(QUEUE_PAUSED_KEY, false)) {
+      renderQueueControlPanel();
+      await pauseAndAwaitRecovery(currentQueueUrl, gcCode);
+      return;
+    }
+
+    // Jeśli strona załadowała się jako błąd / wylogowanie / blokada (np. /error/404.aspx, /error/500.aspx, /account/signin)
+    if (pageClass.isProblem) {
+      await handleQueueItemFailureDecision(currentQueueUrl, gcCode, pageClass.reason, {
+        forceGlobalPause: pageClass.kind === 'cloudflare' || pageClass.kind === 'auth-required',
+        isRateLimited: pageClass.kind === 'rate-limited',
+        isTransient: pageClass.kind === 'server-error',
+        maxTransientRetries: 2,
+        attemptPrefix: '5xx:'
+      });
+      return;
+    }
+
+    // Jeśli jesteśmy na normalnej stronie spoza /compose (np. po wysłaniu logu GC przekierowało na /live/geocache/GC.../log/... lub /geocache/GC...)
     if (!isComposePage()) {
       var activeStepUrl = GM_getValue(ACTIVE_STEP_URL_KEY, '');
-      console.log('[GC Drafts Auto] Landed on post-submit page:', location.pathname, 'activeStepUrl:', activeStepUrl || '(already advanced)');
-      await randomSleep(TIMING.afterSuccess);
-      if (!GM_getValue(ACTIVE_KEY, false)) return;
+      console.log('[GC Drafts Auto] Landed on non-compose page:', location.pathname, 'activeStepUrl:', activeStepUrl || '(none)');
 
-      if (activeStepUrl && queue[0] === activeStepUrl) {
-        await advanceQueueToNext(activeStepUrl);
-      } else {
-        // Kolejka zostala juz przesunieta wczesniej (np. wyscig przekierowania GC z location.assign)
-        var latestQueue = GM_getValue(QUEUE_KEY, []);
-        GM_setValue(ACTIVE_STEP_URL_KEY, '');
-        if (latestQueue.length > 0) {
-          GM_setValue(LAST_ADVANCE_AT_KEY, Date.now());
-          location.assign(latestQueue[0]);
-        } else {
-          await finishQueueAndCleanup('Wszystkie drafty z kolejki zostały wysłane. Lista FP i zdjęć została wyczyszczona.');
+      if (activeStepUrl) {
+        markQueueUrlCompletedImmediate(activeStepUrl);
+        await randomSleep(TIMING.afterSuccess);
+        if (!GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
+        await navigateToNextRemainingOrFinish({ skipped: false });
+        return;
+      }
+
+      // Brak activeStepUrl: albo startujemy/wracamy do bieżącego draftu, albo GC odbiło adres /compose (np. zablokowana skrytka)
+      var bounceAttempt = incStepAttemptCount('bounce:' + currentQueueUrl);
+      if (bounceAttempt <= 2) {
+        if (bounceAttempt === 2) {
+          await sleep(1500);
         }
+        var waitRedirect = await waitWhilePausedOrCooldown(gcCode);
+        if (!waitRedirect.active || !GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
+        if (waitRedirect.skipCurrent) {
+          skipCurrentPausedItemRequested = false;
+          recordQueueDraftFailure(currentQueueUrl, gcCode, 'Pominięto ręcznie przez użytkownika');
+          await advanceQueueToNext(currentQueueUrl, { skipped: true });
+          return;
+        }
+        GM_setValue(LAST_ADVANCE_AT_KEY, Date.now());
+        location.assign(currentQueueUrl);
+      } else {
+        await handleQueueItemFailureDecision(
+          currentQueueUrl,
+          gcCode,
+          'Geocaching.com przekierował poza formularz logu (skrytka zablokowana lub draft niedostępny).',
+          { isTransient: false }
+        );
       }
       return;
     }
 
+    // Jesteśmy na właściwym formularzu /compose w oknie Runnera — wyzeruj licznik odbić nawigacji
+    clearStepAttemptCountsForUrl(currentQueueUrl);
+
     try {
-      var currentQueueUrl = queue[0];
+      syncLiveQueueStatusAndUi({
+        state: 'running',
+        currentCode: gcCode,
+        lastError: null,
+        message: 'Publikowanie ' + (gcCode || 'draftu') + '…'
+      });
+
+      var preWait = await waitWhilePausedOrCooldown(gcCode);
+      if (!preWait.active || !GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
+      if (preWait.skipCurrent) {
+        skipCurrentPausedItemRequested = false;
+        recordQueueDraftFailure(currentQueueUrl, gcCode, 'Pominięto ręcznie przez użytkownika');
+        await advanceQueueToNext(currentQueueUrl, { skipped: true });
+        return;
+      }
 
       console.log('[GC Drafts Auto] Page loaded, waiting before processing...');
       await randomSleep(TIMING.afterPageLoad);
-      if (!GM_getValue(ACTIVE_KEY, false)) return;
-
-      var gcCode = getCurrentComposeGcCode();
+      if (!GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
 
       // Krok 1: Wgraj zdjecia z paczki Jezykk i poczekaj na zakonczenie uploadu
       await tryUploadQueuedPhotos(gcCode);
-      if (!GM_getValue(ACTIVE_KEY, false)) return;
+      if (!GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
 
       // Krok 2: Przyznaj punkt ulubiony (Fav)
       await tryAwardFavoritePoint(gcCode);
-      if (!GM_getValue(ACTIVE_KEY, false)) return;
+      if (!GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
 
-      // Krok 3: Wyslij log
+      var beforeSubmitWait = await waitWhilePausedOrCooldown(gcCode);
+      if (!beforeSubmitWait.active || !GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
+      if (beforeSubmitWait.skipCurrent) {
+        skipCurrentPausedItemRequested = false;
+        recordQueueDraftFailure(currentQueueUrl, gcCode, 'Pominięto ręcznie przez użytkownika');
+        await advanceQueueToNext(currentQueueUrl, { skipped: true });
+        return;
+      }
+
+      // Krok 3: Wyślij log
       await submitWithRetry(
         SELECTORS.postButton,
         SELECTORS.successToast,
@@ -4071,58 +5988,49 @@
         currentQueueUrl
       );
 
-      await randomSleep(TIMING.afterSuccess);
-      if (!GM_getValue(ACTIVE_KEY, false)) return;
-      await advanceQueueToNext(currentQueueUrl);
-    } catch (err) {
-      var failed = GM_getValue(FAILED_KEY, []);
-      failed.push({ url: location.href, error: err.message, at: new Date().toISOString() });
-      GM_setValue(FAILED_KEY, failed);
+      if (!GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
 
-      var summary = buildQueueSummaryMessage(
-        'Kolejka zatrzymana na:\n' + location.href + '\n\nPowod: ' + err.message,
-        { includePending: true }
+      // Natychmiast po potwierdzeniu POST zdejmij opublikowany URL z QUEUE_KEY i zapisz jako wysłany
+      // (zanim rozpocznie się pauza afterSuccess — wyklucza ponowne otwarcie wysłanego już draftu!)
+      markQueueUrlCompletedImmediate(currentQueueUrl);
+      syncLiveQueueStatusAndUi({
+        state: 'running',
+        currentCode: gcCode,
+        lastError: null,
+        message: 'Opublikowano ' + (gcCode || 'log') + ' — przejście dalej…'
+      });
+
+      await randomSleep(TIMING.afterSuccess);
+      if (!GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
+      await navigateToNextRemainingOrFinish({ skipped: false });
+    } catch (err) {
+      var errMsg = err && err.message ? err.message : String(err);
+      var postErrPageClass = classifyGcQueuePage();
+      await handleQueueItemFailureDecision(
+        currentQueueUrl,
+        gcCode,
+        postErrPageClass.isProblem ? postErrPageClass.reason : errMsg,
+        {
+          forceGlobalPause: postErrPageClass.kind === 'cloudflare' || postErrPageClass.kind === 'auth-required',
+          isRateLimited: postErrPageClass.kind === 'rate-limited',
+          isTransient: postErrPageClass.kind === 'server-error',
+          maxTransientRetries: 1,
+          attemptPrefix: '5xx:'
+        }
       );
-      stopQueue(err.message);
-      console.error('[GC Drafts Auto] Error on draft:', location.href, err);
-      alert(summary);
     }
   }
 
   function injectStopFloatingButtonIfActive() {
-    if (!GM_getValue(ACTIVE_KEY, false) || document.getElementById('gc-stop-queue-btn')) return;
-
-    var stopBtn = document.createElement('button');
-    stopBtn.id = 'gc-stop-queue-btn';
-    stopBtn.type = 'button';
-    stopBtn.textContent = 'Zatrzymaj kolejkę';
-    stopBtn.style.position = 'fixed';
-    stopBtn.style.bottom = '16px';
-    stopBtn.style.right = '16px';
-    stopBtn.style.zIndex = '999999';
-    stopBtn.style.padding = '10px 16px';
-    stopBtn.style.background = '#B91C1C';
-    stopBtn.style.color = '#fff';
-    stopBtn.style.border = '1px solid #991B1B';
-    stopBtn.style.borderRadius = '8px';
-    stopBtn.style.cursor = 'pointer';
-    stopBtn.style.fontFamily = 'system-ui, -apple-system, sans-serif';
-    stopBtn.style.fontSize = '13px';
-    stopBtn.style.fontWeight = '600';
-    stopBtn.style.boxShadow = '0 4px 14px rgba(0,0,0,0.24)';
-
-    stopBtn.addEventListener('click', function () {
-      var summary = buildQueueSummaryMessage('Kolejka zatrzymana ręcznie.', { includePending: true });
-      stopQueue('Stopped manually');
-      alert(summary);
-    });
-
-    document.body.appendChild(stopBtn);
+    if (!GM_getValue(ACTIVE_KEY, false) || !isThisTabQueueRunner()) return;
+    installQueueControlListener();
+    startRunnerHeartbeatLoop();
+    renderQueueControlPanel();
   }
 
-  // Ręczny przycisk wgrywania zdjęć na pojedynczej stronie /compose, gdy kolejka NIE jest aktywna
+  // Ręczny przycisk wgrywania zdjęć na pojedynczej stronie /compose, gdy ta karta NIE wykonuje kolejki
   async function mountManualComposePhotoButton() {
-    if (GM_getValue(ACTIVE_KEY, false)) return;
+    if (GM_getValue(ACTIVE_KEY, false) && isThisTabQueueRunner()) return;
     if (location.pathname.indexOf('/compose') === -1) return;
     if (document.getElementById('gc-manual-photo-upload-btn')) return;
 
@@ -4320,59 +6228,494 @@
     placeBridgeBanner(banner);
   }
 
+  function isElementVisibleForClick(el) {
+    if (!el || el.disabled) return false;
+    try {
+      var style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+      if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+        return false;
+      }
+    } catch (e) {
+      // ignore computed style errors in mocked environments
+    }
+    var wrapper = el.closest ? el.closest('.modal-wrapper') : null;
+    if (wrapper && wrapper.style && wrapper.style.display === 'none') {
+      return false;
+    }
+    return true;
+  }
+
+  function isDraftsListExplicitlyEmpty() {
+    var emptyEl = document.querySelector('#draftList .drafts-empty, .draft-list .drafts-empty');
+    if (emptyEl) return true;
+    var heading = document.querySelector('#draftsHeadingContiner h1');
+    if (heading && queryAllFirst(SELECTORS.draftItem).length === 0 && !findNativeDeleteAllButton()) {
+      return Boolean(document.querySelector('#draftList .callout'));
+    }
+    return false;
+  }
+
+  async function waitForDraftsListSettled(timeoutMs) {
+    var deadline = Date.now() + (timeoutMs || 12000);
+    while (Date.now() < deadline) {
+      var items = queryAllFirst(SELECTORS.draftItem);
+      var deleteBtn = findNativeDeleteAllButton();
+      if (items.length > 0 || (deleteBtn && !deleteBtn.disabled)) {
+        return { hasDrafts: true, count: items.length };
+      }
+      if (isDraftsListExplicitlyEmpty()) {
+        return { hasDrafts: false, count: 0 };
+      }
+      await sleep(250);
+    }
+    var finalItems = queryAllFirst(SELECTORS.draftItem);
+    var finalDeleteBtn = findNativeDeleteAllButton();
+    return {
+      hasDrafts: finalItems.length > 0 || Boolean(finalDeleteBtn && !finalDeleteBtn.disabled),
+      count: finalItems.length
+    };
+  }
+
+  function findDeleteConfirmModalButton() {
+    var dialogs = Array.prototype.slice.call(
+      document.querySelectorAll('.modal-confirm[role="dialog"], .modal-wrapper .modal-confirm, [role="dialog"][aria-modal="true"]')
+    );
+    for (var i = 0; i < dialogs.length; i++) {
+      var dialog = dialogs[i];
+      if (!isElementVisibleForClick(dialog)) continue;
+      var buttons = Array.prototype.slice.call(dialog.querySelectorAll('button'));
+      if (!buttons.length) continue;
+
+      // 1) Szukaj po tekście przycisku potwierdzającego usunięcie (EN / PL / inne języki)
+      for (var j = 0; j < buttons.length; j++) {
+        var b = buttons[j];
+        if (!isElementVisibleForClick(b)) continue;
+        var cls = (b.className || '').toLowerCase();
+        var txt = (b.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (cls.indexOf('btn-close') !== -1 || cls.indexOf('cancel') !== -1) continue;
+        if (/^(cancel|anuluj|zamknij|close|no|nie)$/i.test(txt)) continue;
+        if (/(yes,\s*delete|tak,\s*usu|delete\s+\d+\s+draft|usuń\s+\d+|confirm|btn-danger|btn-destructive)/i.test(txt + ' ' + cls)) {
+          return b;
+        }
+      }
+
+      // 2) Fallback: główny przycisk akcji w modal-confirm niebędący Cancel/Close
+      for (var k = buttons.length - 1; k >= 0; k--) {
+        var fb = buttons[k];
+        if (!isElementVisibleForClick(fb)) continue;
+        var fbCls = (fb.className || '').toLowerCase();
+        var fbTxt = (fb.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (fbCls.indexOf('btn-close') !== -1 || fbCls.indexOf('btn-link') !== -1 || fbCls.indexOf('cancel') !== -1) continue;
+        if (/^(cancel|anuluj|zamknij|close|no|nie)$/i.test(fbTxt)) continue;
+        return fb;
+      }
+    }
+    return null;
+  }
+
+  async function waitForDeleteConfirmModalButton(timeoutMs) {
+    var deadline = Date.now() + (timeoutMs || 6000);
+    while (Date.now() < deadline) {
+      var btn = findDeleteConfirmModalButton();
+      if (btn) return btn;
+      await sleep(150);
+    }
+    return null;
+  }
+
+  async function waitForDraftsClearedAfterDelete(prevAlertText, timeoutMs) {
+    var deadline = Date.now() + (timeoutMs || 15000);
+    while (Date.now() < deadline) {
+      var alertEl = document.querySelector('#alertContainer .alert-danger, #alertContainer .alert-error');
+      if (alertEl) {
+        var errTxt = (alertEl.innerText || alertEl.textContent || '').replace(/\s+/g, ' ').trim();
+        return { ok: false, reason: errTxt || 'Geocaching.com zgłosił błąd usuwania draftów.' };
+      }
+
+      var count = queryAllFirst(SELECTORS.draftItem).length;
+      var alertText = getAlertContainerText();
+      var hasDeletedSuccess =
+        Boolean(document.querySelector('#alertContainer .alert-success')) &&
+        alertText &&
+        alertText !== prevAlertText;
+
+      if (count === 0 && (isDraftsListExplicitlyEmpty() || hasDeletedSuccess)) {
+        return { ok: true, alertText: alertText };
+      }
+      await sleep(250);
+    }
+    var remaining = queryAllFirst(SELECTORS.draftItem).length;
+    if (remaining === 0) {
+      return { ok: true, alertText: getAlertContainerText() };
+    }
+    return {
+      ok: false,
+      reason: 'Przekroczono czas oczekiwania na usunięcie starych draftów (pozostało: ' + remaining + ').'
+    };
+  }
+
+  async function autoDeleteExistingDraftsIfNeeded(manifest) {
+    if (!manifest || !manifest.replaceExistingDrafts) {
+      return { ok: true, deleted: false };
+    }
+
+    var settled = await waitForDraftsListSettled(12000);
+    var replacedBundleId = await gmGetAsync(REPLACE_DELETED_BUNDLE_KEY, '');
+    var alreadyAttemptedForBundle = Boolean(manifest.bundleId) && replacedBundleId === manifest.bundleId;
+
+    if (!settled.hasDrafts) {
+      return { ok: true, deleted: alreadyAttemptedForBundle };
+    }
+
+    if (alreadyAttemptedForBundle) {
+      return {
+        ok: false,
+        reason: 'Poprzednie usuwanie starych draftów nie wyczyściło listy — usuń stare drafty ręcznie i kliknij "Wgraj plik .txt ponownie".'
+      };
+    }
+
+    var nativeDeleteAll = findNativeDeleteAllButton();
+    if (!nativeDeleteAll || nativeDeleteAll.disabled) {
+      return {
+        ok: false,
+        reason: 'Nie znaleziono przycisku "Delete All" na stronie draftów — usuń stare drafty ręcznie przed wgraniem nowej paczki.'
+      };
+    }
+
+    setBridgeBannerStatus('Usuwanie starych draftów z Geocaching.com przed wgraniem nowej paczki…');
+    ensureBridgeBannerMounted();
+    writeQueueStatus({
+      state: 'deleting-old',
+      bundleId: manifest.bundleId || '',
+      total: Number(manifest.draftCount) || 0,
+      completed: 0,
+      failed: 0,
+      message: 'Usuwanie starych draftów z Geocaching.com…'
+    });
+
+    var prevAlertText = getAlertContainerText();
+    nativeDeleteAll.click();
+
+    var confirmBtn = await waitForDeleteConfirmModalButton(6000);
+    if (!confirmBtn) {
+      return {
+        ok: false,
+        reason: 'Nie wykryto okna potwierdzenia usunięcia draftów — potwierdź usunięcie ręcznie i kliknij "Wgraj plik .txt ponownie".'
+      };
+    }
+
+    // Zapisz znacznik PRZED kliknięciem potwierdzenia: jeśli GC natychmiast przeładuje stronę,
+    // po odświeżeniu skrypt zobaczy pustą listę i od razu wgra nową paczkę bez pętli usuwania.
+    if (manifest.bundleId) {
+      await gmSetAsync(REPLACE_DELETED_BUNDLE_KEY, manifest.bundleId);
+      try { GM_setValue(REPLACE_DELETED_BUNDLE_KEY, manifest.bundleId); } catch (e) {}
+    }
+
+    hadDraftItemsOnPage = false;
+    await sleep(180);
+    confirmBtn.click();
+
+    // Czekamy na wyczyszczenie listy (w przypadku przeładowania strony wykonanie naturalnie przerwie się i dokończy po reloadzie)
+    var clearRes = await waitForDraftsClearedAfterDelete(prevAlertText, 15000);
+    if (!clearRes.ok) {
+      return clearRes;
+    }
+
+    hadDraftItemsOnPage = false;
+    // Krótka pauza na stabilizację DOM po belce "Your drafts have been deleted."
+    await sleep(450);
+    return { ok: true, deleted: true, alertText: clearRes.alertText || '' };
+  }
+
+  async function waitForUploadedDraftsRendered(timeoutMs) {
+    var deadline = Date.now() + (timeoutMs || 10000);
+    while (Date.now() < deadline) {
+      var urls = getDraftUrlsFromList();
+      if (urls.length > 0) {
+        return urls.length;
+      }
+      await sleep(250);
+    }
+    return getDraftUrlsFromList().length;
+  }
+
+  async function startPublishingQueue(options) {
+    var opts = options || {};
+    var skipConfirm = Boolean(opts.skipConfirm);
+    var postBtn = opts.postBtn || document.getElementById('gc-post-queue-btn');
+    var bundleId = typeof opts.bundleId === 'string' ? opts.bundleId : '';
+
+    if (isToolbarBusy) {
+      return { ok: false, reason: 'Kolejka jest już uruchamiana.' };
+    }
+    isToolbarBusy = true;
+    var originalText = postBtn ? postBtn.textContent : 'Publikuj kolejkę';
+    setToolbarDisabled(true);
+
+    try {
+      var urls = await scrollAllDraftsIntoView(function (count, step) {
+        if (postBtn) {
+          postBtn.textContent = 'Przewijanie (' + step + ') - ' + count + '…';
+        }
+        if (skipConfirm) {
+          setBridgeBannerStatus('Przygotowywanie kolejki publikacji (' + count + ' draftów)…');
+        }
+      });
+
+      if (!urls.length) {
+        var emptyMsg = 'Nie znaleziono żadnych draftów do wysłania.';
+        if (skipConfirm) {
+          setBridgeBannerStatus(emptyMsg);
+          writeQueueStatus({
+            state: 'error',
+            bundleId: bundleId,
+            lastError: emptyMsg,
+            message: emptyMsg
+          });
+        } else {
+          alert(emptyMsg);
+        }
+        return { ok: false, reason: emptyMsg };
+      }
+
+      var favs = getFavList();
+      var urlGcs = new Set(urls.map(extractGcFromUrl).filter(Boolean));
+      var matchedFavs = favs.filter(function (gc) { return urlGcs.has(gc); });
+      var missingFavs = favs.filter(function (gc) { return !urlGcs.has(gc); });
+
+      var photoSummary = getQueuedPhotosSummary();
+      var matchedPhotoGcs = photoSummary.cacheCodes.filter(function (gc) { return urlGcs.has(gc); });
+
+      var queueOpts = getActiveQueueOptions();
+      var etaSeconds = estimateEtaSeconds(urls.length, queueOpts);
+
+      if (!skipConfirm) {
+        var confirmMsg = 'Załadowano ' + urls.length + ' draftów (szacowany czas: ' + formatEtaLabel(etaSeconds) + ').';
+        if (favs.length > 0) {
+          confirmMsg += '\nPunkty ulubione (FP) dopasowane do kolejki: ' + matchedFavs.length + ' / ' + favs.length + '.';
+          if (missingFavs.length > 0) {
+            confirmMsg += '\nUwaga - brak na liście draftów: ' + missingFavs.join(', ');
+          }
+        }
+        if (photoSummary.totalPhotos > 0) {
+          confirmMsg += '\nZdjęcia z Jeżykk dopasowane do kolejki: ' + matchedPhotoGcs.length + ' / ' + photoSummary.cacheCodes.length + ' keszy (' + photoSummary.totalPhotos + ' zdjęć łącznie).';
+        }
+        if (queueOpts.cooldownEvery > 0 && queueOpts.cooldownSeconds > 0 && urls.length > queueOpts.cooldownEvery) {
+          confirmMsg += '\nTryb dużych paczek: przerwa ' + queueOpts.cooldownSeconds + ' s co ' + queueOpts.cooldownEvery + ' logów' + (queueOpts.skipFailedItems ? ', pomijanie pojedynczych błędów.' : '.');
+        } else if (queueOpts.skipFailedItems) {
+          confirmMsg += '\nPojedyncze błędy skrzynek będą pomijane i raportowane na końcu.';
+        }
+        confirmMsg += '\n\nRozpocząć automatyczne publikowanie po kolei?';
+
+        if (GM_getValue(ACTIVE_KEY, false) && !isThisTabQueueRunner()) {
+          confirmMsg += '\n\nUWAGA: Kolejka publikacji jest już aktywna w innym oknie/karcie — uruchomienie jej tutaj przejmie wykonywanie w tej karcie.';
+        }
+
+        if (!confirm(confirmMsg)) {
+          return { ok: false, cancelled: true };
+        }
+      }
+
+      if (bundleId) {
+        await gmSetAsync(AUTO_STARTED_BUNDLE_KEY, bundleId);
+        try { GM_setValue(AUTO_STARTED_BUNDLE_KEY, bundleId); } catch (e) {}
+      }
+
+      writeStepAttemptsMap({});
+      claimQueueRunnerForCurrentTab();
+
+      var firstCode = extractGcFromUrl(urls[0]) || '';
+      GM_setValue(FAV_AWARDED_KEY, []);
+      GM_setValue(FAV_FAILED_KEY, []);
+      GM_setValue(PHOTO_UPLOADED_KEY, []);
+      GM_setValue(PHOTO_FAILED_KEY, []);
+      GM_setValue(FAILED_KEY, []);
+      GM_setValue(QUEUE_POSTED_URLS_KEY, []);
+      GM_setValue(ACTIVE_STEP_URL_KEY, '');
+      GM_setValue(LAST_ADVANCE_AT_KEY, Date.now());
+      GM_setValue(QUEUE_TOTAL_KEY, urls.length);
+      GM_setValue(QUEUE_COMPLETED_KEY, 0);
+      GM_setValue(QUEUE_PAUSED_KEY, false);
+      GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+      GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+      GM_setValue(QUEUE_KEY, urls);
+      GM_setValue(ACTIVE_KEY, true);
+      touchRunnerHeartbeat();
+      writeQueueStatus({
+        state: 'running',
+        bundleId: bundleId || readQueueStatusSync().bundleId || '',
+        total: urls.length,
+        completed: 0,
+        failed: 0,
+        failedItems: [],
+        currentCode: firstCode,
+        cooldownUntil: 0,
+        etaSeconds: etaSeconds,
+        lastError: null,
+        message: 'Rozpoczęto publikowanie (' + urls.length + ' draftów)…'
+      });
+      location.assign(urls[0]);
+      return { ok: true, count: urls.length };
+    } finally {
+      isToolbarBusy = false;
+      setToolbarDisabled(false);
+      if (postBtn) {
+        postBtn.textContent = originalText;
+      }
+    }
+  }
+
   async function initDraftsUploadBridge() {
     if (!isDraftsPage() || bridgeAutoUploadStarted) return;
     bridgeAutoUploadStarted = true;
-    injectStyles();
+    bridgeUploadBusyCount += 1;
+    try {
+      injectStyles();
 
-    var manifest = await loadManifestAsync();
-    if (!manifest || !manifest.visitsText) return;
+      var manifest = await loadManifestAsync();
+      if (!manifest || !manifest.visitsText) return;
 
-    await syncFavsFromManifestIfNeeded(manifest);
-    updatePhotosButtonAppearance(document.getElementById('gc-photos-status-btn'));
+      if (!canThisTabRunAutoUploadBridge()) {
+        setBridgeBannerStatus('Paczka z Jeżykk jest obsługiwana w osobnym oknie publikacji.');
+        ensureBridgeBannerMounted();
+        return;
+      }
 
-    var favCount = Array.isArray(manifest.favoriteCodes) ? manifest.favoriteCodes.length : 0;
-    var photoCount = manifest.totalPhotos || 0;
-    var injectedBundleId = await gmGetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
-    var alreadyInjected = Boolean(manifest.bundleId) && injectedBundleId === manifest.bundleId;
+      await syncFavsFromManifestIfNeeded(manifest);
+      updatePhotosButtonAppearance(document.getElementById('gc-photos-status-btn'));
 
-    if (alreadyInjected) {
+      var favCount = Array.isArray(manifest.favoriteCodes) ? manifest.favoriteCodes.length : 0;
+      var photoCount = manifest.totalPhotos || 0;
+      var injectedBundleId = await gmGetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
+      var autoStartedBundleId = await gmGetAsync(AUTO_STARTED_BUNDLE_KEY, '');
+      var alreadyInjected = Boolean(manifest.bundleId) && injectedBundleId === manifest.bundleId;
+      var alreadyAutoStarted = Boolean(manifest.bundleId) && autoStartedBundleId === manifest.bundleId;
+      var wantsAutoStart = shouldAutoStartQueue(manifest);
+
+      if (alreadyInjected) {
+        if (wantsAutoStart && !alreadyAutoStarted && !GM_getValue(ACTIVE_KEY, false)) {
+          setBridgeBannerStatus('Paczka już przesłana — automatyczne uruchamianie kolejki publikacji…');
+          ensureBridgeBannerMounted();
+          await waitForUploadedDraftsRendered(10000);
+          await sleep(350);
+          await startPublishingQueue({
+            skipConfirm: true,
+            bundleId: manifest.bundleId || ''
+          });
+          return;
+        }
+        setBridgeBannerStatus(
+          (manifest.fileName || 'geocache_visits.txt') +
+          ' już przesłany (' + manifest.draftCount + ' draftów · ' + favCount + ' FP · ' + photoCount + ' zdjęć) - gotowe do "Publikuj kolejkę".'
+        );
+        ensureBridgeBannerMounted();
+        return;
+      }
+
       setBridgeBannerStatus(
         (manifest.fileName || 'geocache_visits.txt') +
-        ' już przesłany (' + manifest.draftCount + ' draftów · ' + favCount + ' FP · ' + photoCount + ' zdjęć) - gotowe do "Publikuj kolejkę".'
+        ' · ' + manifest.draftCount + ' draftów · ' + favCount + ' FP · ' + photoCount + ' zdjęć - oczekiwanie na załadowanie strony draftów…'
       );
       ensureBridgeBannerMounted();
-      return;
-    }
 
-    setBridgeBannerStatus(
-      (manifest.fileName || 'geocache_visits.txt') +
-      ' · ' + manifest.draftCount + ' draftów · ' + favCount + ' FP · ' + photoCount + ' zdjęć - oczekiwanie na załadowanie strony draftów…'
-    );
-    ensureBridgeBannerMounted();
+      // Czekamy aż Backbone wyrenderuje #draftsHub z ukrytym input#fileUpload.csv-upload
+      var input = await waitForVisitsFileInput(12000);
+      if (!input) {
+        setBridgeBannerStatus(
+          'Nie wykryto pola #fileUpload na stronie - kliknij "Wgraj plik .txt ponownie", gdy lista draftów się załaduje.'
+        );
+        ensureBridgeBannerMounted();
+        writeQueueStatus({
+          state: 'error',
+          bundleId: manifest.bundleId || '',
+          message: 'Nie wykryto pola wgrywania draftów na Geocaching.com.'
+        });
+        return;
+      }
 
-    // Czekamy aż Backbone wyrenderuje #draftsHub z ukrytym input#fileUpload.csv-upload
-    var input = await waitForVisitsFileInput(12000);
-    if (!input) {
-      setBridgeBannerStatus(
-        'Nie wykryto pola #fileUpload na stronie - kliknij "Wgraj plik .txt ponownie", gdy lista draftów się załaduje.'
-      );
+      // Wariant 1A: automatyczne usunięcie starych draftów przed wgraniem nowej paczki
+      if (manifest.replaceExistingDrafts) {
+        var delRes = await autoDeleteExistingDraftsIfNeeded(manifest);
+        if (!delRes.ok) {
+          setBridgeBannerStatus(delRes.reason || 'Nie udało się automatycznie usunąć starych draftów.');
+          ensureBridgeBannerMounted();
+          writeQueueStatus({
+            state: 'error',
+            bundleId: manifest.bundleId || '',
+            lastError: delRes.reason || 'Błąd usuwania starych draftów.',
+            message: delRes.reason || 'Nie udało się automatycznie usunąć starych draftów.'
+          });
+          return;
+        }
+        // Po in-place usunięciu upewnij się, że #fileUpload nadal jest podpięty w świeżym DOM
+        input = await waitForVisitsFileInput(8000);
+        if (!input) {
+          var missingInputAfterDelMsg =
+            'Usunięto stare drafty, ale nie znaleziono pola #fileUpload — kliknij "Wgraj plik .txt ponownie".';
+          setBridgeBannerStatus(missingInputAfterDelMsg);
+          ensureBridgeBannerMounted();
+          writeQueueStatus({
+            state: 'error',
+            bundleId: manifest.bundleId || '',
+            lastError: missingInputAfterDelMsg,
+            message: missingInputAfterDelMsg
+          });
+          return;
+        }
+      }
+
+      // Krótka pauza na zakończenie podpinania listenerów Backbone po renderze
+      await sleep(350);
+      setBridgeBannerStatus('Automatyczne wgrywanie ' + (manifest.fileName || 'geocache_visits.txt') + ' do Geocaching.com…');
       ensureBridgeBannerMounted();
-      return;
-    }
+      writeQueueStatus({
+        state: 'uploading',
+        bundleId: manifest.bundleId || '',
+        total: Number(manifest.draftCount) || 0,
+        completed: 0,
+        failed: 0,
+        message: 'Wgrywanie ' + (manifest.fileName || 'geocache_visits.txt') + ' na Geocaching.com…'
+      });
 
-    // Krótka pauza na zakończenie podpinania listenerów Backbone po renderze
-    await sleep(350);
-    setBridgeBannerStatus('Automatyczne wgrywanie ' + (manifest.fileName || 'geocache_visits.txt') + ' do Geocaching.com…');
-    ensureBridgeBannerMounted();
+      var res = await injectVisitsFile();
+      if (res.ok) {
+        var readyMsg = formatUploadResultMessage(res, manifest);
+        setBridgeBannerStatus(readyMsg);
+        writeQueueStatus({
+          state: 'ready-to-publish',
+          bundleId: manifest.bundleId || '',
+          total: Number(manifest.draftCount) || res.addedDrafts || 0,
+          completed: 0,
+          failed: 0,
+          failedItems: [],
+          lastError: null,
+          message: readyMsg
+        });
 
-    var res = await injectVisitsFile();
-    if (res.ok) {
-      setBridgeBannerStatus(formatUploadResultMessage(res, manifest));
-    } else {
-      setBridgeBannerStatus(res.reason || 'Nie udało się automatycznie wgrać pliku.');
+        if (wantsAutoStart && !alreadyAutoStarted && !GM_getValue(ACTIVE_KEY, false)) {
+          setBridgeBannerStatus('Wgrano paczkę — uruchamianie kolejki publikacji…');
+          ensureBridgeBannerMounted();
+          await waitForUploadedDraftsRendered(10000);
+          await sleep(350);
+          await startPublishingQueue({
+            skipConfirm: true,
+            bundleId: manifest.bundleId || ''
+          });
+        }
+      } else {
+        var failMsg = res.reason || 'Nie udało się automatycznie wgrać pliku.';
+        setBridgeBannerStatus(failMsg);
+        writeQueueStatus({
+          state: 'error',
+          bundleId: manifest.bundleId || '',
+          lastError: failMsg,
+          message: failMsg
+        });
+      }
+      ensureBridgeBannerMounted();
+    } finally {
+      bridgeUploadBusyCount = Math.max(0, bridgeUploadBusyCount - 1);
     }
-    ensureBridgeBannerMounted();
   }
 
   // --- SEKCJA 4: PASEK PRZYCISKÓW NA /account/drafts (ODPORNY NA RE-RENDER) ---
@@ -4519,60 +6862,13 @@
     postBtn.textContent = 'Publikuj kolejkę';
     postBtn.title = 'Przewiń listę i opublikuj wszystkie drafty po kolei (razem ze zdjęciami i FP)';
 
-    postBtn.addEventListener('click', async function () {
-      if (isToolbarBusy) return;
-      isToolbarBusy = true;
-      var originalText = postBtn.textContent;
-      setToolbarDisabled(true);
-
-      try {
-        var urls = await scrollAllDraftsIntoView(function (count, step) {
-          postBtn.textContent = 'Przewijanie (' + step + ') - ' + count + '…';
-        });
-
-        if (!urls.length) {
-          alert('Nie znaleziono żadnych draftów do wysłania.');
-          return;
-        }
-
-        var favs = getFavList();
-        var urlGcs = new Set(urls.map(extractGcFromUrl).filter(Boolean));
-        var matchedFavs = favs.filter(function (gc) { return urlGcs.has(gc); });
-        var missingFavs = favs.filter(function (gc) { return !urlGcs.has(gc); });
-
-        var photoSummary = getQueuedPhotosSummary();
-        var matchedPhotoGcs = photoSummary.cacheCodes.filter(function (gc) { return urlGcs.has(gc); });
-
-        var confirmMsg = 'Załadowano ' + urls.length + ' draftów.';
-        if (favs.length > 0) {
-          confirmMsg += '\nPunkty ulubione (FP) dopasowane do kolejki: ' + matchedFavs.length + ' / ' + favs.length + '.';
-          if (missingFavs.length > 0) {
-            confirmMsg += '\nUwaga - brak na liście draftów: ' + missingFavs.join(', ');
-          }
-        }
-        if (photoSummary.totalPhotos > 0) {
-          confirmMsg += '\nZdjęcia z Jeżykk dopasowane do kolejki: ' + matchedPhotoGcs.length + ' / ' + photoSummary.cacheCodes.length + ' keszy (' + photoSummary.totalPhotos + ' zdjęć łącznie).';
-        }
-        confirmMsg += '\n\nRozpocząć automatyczne publikowanie po kolei?';
-
-        if (!confirm(confirmMsg)) {
-          return;
-        }
-
-        GM_setValue(FAV_AWARDED_KEY, []);
-        GM_setValue(FAV_FAILED_KEY, []);
-        GM_setValue(PHOTO_UPLOADED_KEY, []);
-        GM_setValue(PHOTO_FAILED_KEY, []);
-        GM_setValue(ACTIVE_STEP_URL_KEY, '');
-        GM_setValue(LAST_ADVANCE_AT_KEY, Date.now());
-        GM_setValue(QUEUE_KEY, urls);
-        GM_setValue(ACTIVE_KEY, true);
-        location.assign(urls[0]);
-      } finally {
-        isToolbarBusy = false;
-        setToolbarDisabled(false);
-        postBtn.textContent = originalText;
-      }
+    postBtn.addEventListener('click', function () {
+      var manifest = loadManifestSync();
+      startPublishingQueue({
+        skipConfirm: false,
+        postBtn: postBtn,
+        bundleId: (manifest && manifest.bundleId) || ''
+      });
     });
 
     // 4. Przekaż drafty do Jeżykk - przycisk dzielony z wyborem trybu (Blank / Short / Full) zapamiętywanym jak ustawienie
@@ -4901,7 +7197,41 @@
     studioBar.appendChild(splitWrap);
     studioBar.appendChild(deleteAllBtn);
 
+    var existingQueue = GM_getValue(QUEUE_KEY, []);
+    var hasPausedQueue =
+      Boolean(GM_getValue(ACTIVE_KEY, false)) &&
+      Boolean(GM_getValue(QUEUE_PAUSED_KEY, false)) &&
+      Array.isArray(existingQueue) &&
+      existingQueue.length > 0;
+
     bar.appendChild(postBtn);
+    if (hasPausedQueue) {
+      var resumeBtn = document.createElement('button');
+      resumeBtn.id = 'gc-resume-queue-btn';
+      resumeBtn.type = 'button';
+      resumeBtn.className = 'gc-auto-btn gc-auto-btn-photos';
+      resumeBtn.textContent = '▶ Wznów kolejkę (' + existingQueue.length + ')';
+      resumeBtn.title = 'Wznów wstrzymaną kolejkę bez ponownego skanowania listy';
+      resumeBtn.addEventListener('click', function () {
+        var latest = GM_getValue(QUEUE_KEY, []);
+        if (!Array.isArray(latest) || !latest.length) {
+          alert('Brak pozostałych draftów w zapisanej kolejce.');
+          resumeBtn.remove();
+          return;
+        }
+        GM_setValue(QUEUE_PAUSED_KEY, false);
+        GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+        GM_setValue(ACTIVE_KEY, true);
+        writeQueueStatus({
+          state: 'running',
+          currentCode: extractGcFromUrl(latest[0]) || '',
+          lastError: null,
+          message: 'Wznowiono kolejkę (' + latest.length + ' pozostałych)…'
+        });
+        location.assign(latest[0]);
+      });
+      bar.appendChild(resumeBtn);
+    }
     bar.appendChild(favBtn);
     bar.appendChild(photosBtn);
 
@@ -4976,7 +7306,7 @@
   }
 
   function checkDraftsEmptiedCleanup() {
-    if (!isDraftsPage() || GM_getValue(ACTIVE_KEY, false)) return;
+    if (!isDraftsPage() || GM_getValue(ACTIVE_KEY, false) || isBridgeUploadBusy()) return;
     var itemsCount = queryAllFirst(SELECTORS.draftItem).length;
     if (itemsCount > 0) {
       hadDraftItemsOnPage = true;
@@ -4985,13 +7315,40 @@
 
     var isEmptyVisible = Boolean(document.querySelector('#draftList .drafts-empty'));
     if (hadDraftItemsOnPage && isEmptyVisible && !isAutoClearingEmpty) {
+      // Nie czyść paczki, jeśli w pamięci czeka jeszcze niewgrany manifest z Jeżykk
+      // (np. wariant 1A usuwa stare drafty przed wgraniem nowej paczki albo użytkownik
+      // ręcznie wyczyścił stare drafty przed kliknięciem "Wgraj plik .txt ponownie").
+      var syncManifest = loadManifestSync();
+      if (syncManifest && syncManifest.visitsText) {
+        var syncInjectedId = GM_getValue(VISITS_INJECTED_BUNDLE_KEY, '');
+        if (!syncManifest.bundleId || syncInjectedId !== syncManifest.bundleId) {
+          hadDraftItemsOnPage = false;
+          return;
+        }
+      }
+
       hadDraftItemsOnPage = false;
       isAutoClearingEmpty = true;
-      bridgeBannerDismissed = true;
-      clearBridgeBundle().then(function () {
-        var banner = document.getElementById('gc-bridge-upload-banner');
-        if (banner) banner.remove();
-        isAutoClearingEmpty = false;
+      Promise.all([
+        loadManifestAsync(),
+        gmGetAsync(VISITS_INJECTED_BUNDLE_KEY, '')
+      ]).then(function (results) {
+        var manifest = results[0];
+        var injectedId = results[1];
+        if (isBridgeUploadBusy()) {
+          isAutoClearingEmpty = false;
+          return;
+        }
+        if (manifest && manifest.visitsText && (!manifest.bundleId || injectedId !== manifest.bundleId)) {
+          isAutoClearingEmpty = false;
+          return;
+        }
+        bridgeBannerDismissed = true;
+        return clearBridgeBundle().then(function () {
+          var banner = document.getElementById('gc-bridge-upload-banner');
+          if (banner) banner.remove();
+          isAutoClearingEmpty = false;
+        });
       }).catch(function () {
         isAutoClearingEmpty = false;
       });
@@ -5060,6 +7417,7 @@
     getManifest: loadManifestAsync,
     getFavoriteCodes: getFavList,
     getPhotosForCache: getPhotosForCache,
+    getQueueStatus: readQueueStatusAsync,
     injectVisitsFile: injectVisitsFile,
     uploadPhotosForCache: uploadPhotosForCache,
     clearBundle: clearBridgeBundle
