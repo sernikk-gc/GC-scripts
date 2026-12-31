@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jeżykk - Draft manager
 // @namespace    https://github.com/sernikk-gc/gcscripts
-// @version      4.0.0
+// @version      4.0.1
 // @description  Autoscroll listy draftów, kolejka publikacji, automatyczne FP, wgrywanie zdjęć oraz dwukierunkowy mostek z aplikacją Jeżykk.
 // @author       Jeżykk
 // @icon         https://draft.geopyra.pl/favicon.svg?v=jezykk1
@@ -36,7 +36,7 @@
 (function () {
   'use strict';
 
-  var SCRIPT_VERSION = '4.0.0';
+  var SCRIPT_VERSION = '4.0.1';
 
   // Centralna konfiguracja domen aplikacji Jeżykk (łatwa zmiana adresu w przyszłości)
   var DEFAULT_STUDIO_ORIGIN = 'https://draft.geopyra.pl';
@@ -70,6 +70,7 @@
   var QUEUE_STATUS_KEY = 'geodraft_bridge_queue_status_v1';
   var QUEUE_CONTROL_KEY = 'geodraft_bridge_queue_control_v1';
   var REPLACE_DELETED_BUNDLE_KEY = 'geodraft_bridge_replace_deleted_v1';
+  var AUTO_STARTED_BUNDLE_KEY = 'geodraft_bridge_auto_started_v1';
 
   var DEFAULT_QUEUE_OPTIONS = {
     skipFailedItems: true,
@@ -213,6 +214,19 @@
     };
   }
 
+  function shouldAutoStartQueue(manifest) {
+    if (!manifest || typeof manifest !== 'object') return false;
+    if (manifest.autoPublish === true || manifest.autoStart === true) return true;
+    if (
+      manifest.queueOptions &&
+      typeof manifest.queueOptions === 'object' &&
+      (manifest.queueOptions.autoPublish === true || manifest.queueOptions.autoStart === true)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   function buildIdleQueueStatus() {
     return {
       state: 'idle',
@@ -310,7 +324,8 @@
               'popup-launch',
               'queue-status',
               'queue-control',
-              'marathon-mode'
+              'marathon-mode',
+              'auto-publish'
             ]
           })
         })
@@ -1382,10 +1397,12 @@
           await gmSetAsync(PHOTO_DONE_CODES_KEY, JSON.stringify([]));
           await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
           await gmSetAsync(REPLACE_DELETED_BUNDLE_KEY, '');
+          await gmSetAsync(AUTO_STARTED_BUNDLE_KEY, '');
           await gmSetAsync(QUEUE_OPTIONS_KEY, JSON.stringify(normalizedQueueOpts));
           try {
             GM_setValue(VISITS_INJECTED_BUNDLE_KEY, '');
             GM_setValue(REPLACE_DELETED_BUNDLE_KEY, '');
+            GM_setValue(AUTO_STARTED_BUNDLE_KEY, '');
             GM_setValue(QUEUE_OPTIONS_KEY, JSON.stringify(normalizedQueueOpts));
           } catch (e) {
             // ignore sync fallback error
@@ -1587,6 +1604,7 @@
           await gmDeleteAsync(PHOTO_DONE_CODES_KEY);
           await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
           await gmSetAsync(REPLACE_DELETED_BUNDLE_KEY, '');
+          await gmSetAsync(AUTO_STARTED_BUNDLE_KEY, '');
           await gmSetAsync(QUEUE_OPTIONS_KEY, JSON.stringify(DEFAULT_QUEUE_OPTIONS));
           await gmSetAsync(FAVS_KEY, []);
           await gmSetAsync(FAV_AWARDED_KEY, []);
@@ -1874,9 +1892,11 @@
     await gmDeleteAsync(PHOTO_DONE_CODES_KEY);
     await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
     await gmSetAsync(REPLACE_DELETED_BUNDLE_KEY, '');
+    await gmSetAsync(AUTO_STARTED_BUNDLE_KEY, '');
     try {
       GM_setValue(VISITS_INJECTED_BUNDLE_KEY, '');
       GM_setValue(REPLACE_DELETED_BUNDLE_KEY, '');
+      GM_setValue(AUTO_STARTED_BUNDLE_KEY, '');
     } catch (e) {}
     await gmSetAsync(FAVS_KEY, []);
     await gmSetAsync(FAV_AWARDED_KEY, []);
@@ -4347,7 +4367,9 @@
     var stableChecksNeeded = opts.stableChecksNeeded || 2;
     var maxSteps = opts.maxSteps || 60;
 
-    if (document.documentElement.scrollHeight <= window.innerHeight + 20) {
+    var docScrollHeight = Number(document.documentElement && document.documentElement.scrollHeight) || 0;
+    var winInnerHeight = Number(window.innerHeight) || 0;
+    if (docScrollHeight <= winInnerHeight + 20) {
       return getDraftUrlsFromList();
     }
 
@@ -5343,6 +5365,135 @@
     return { ok: true, deleted: true, alertText: clearRes.alertText || '' };
   }
 
+  async function waitForUploadedDraftsRendered(timeoutMs) {
+    var deadline = Date.now() + (timeoutMs || 10000);
+    while (Date.now() < deadline) {
+      var urls = getDraftUrlsFromList();
+      if (urls.length > 0) {
+        return urls.length;
+      }
+      await sleep(250);
+    }
+    return getDraftUrlsFromList().length;
+  }
+
+  async function startPublishingQueue(options) {
+    var opts = options || {};
+    var skipConfirm = Boolean(opts.skipConfirm);
+    var postBtn = opts.postBtn || document.getElementById('gc-post-queue-btn');
+    var bundleId = typeof opts.bundleId === 'string' ? opts.bundleId : '';
+
+    if (isToolbarBusy) {
+      return { ok: false, reason: 'Kolejka jest już uruchamiana.' };
+    }
+    isToolbarBusy = true;
+    var originalText = postBtn ? postBtn.textContent : 'Publikuj kolejkę';
+    setToolbarDisabled(true);
+
+    try {
+      var urls = await scrollAllDraftsIntoView(function (count, step) {
+        if (postBtn) {
+          postBtn.textContent = 'Przewijanie (' + step + ') - ' + count + '…';
+        }
+        if (skipConfirm) {
+          setBridgeBannerStatus('Przygotowywanie kolejki publikacji (' + count + ' draftów)…');
+        }
+      });
+
+      if (!urls.length) {
+        var emptyMsg = 'Nie znaleziono żadnych draftów do wysłania.';
+        if (skipConfirm) {
+          setBridgeBannerStatus(emptyMsg);
+          writeQueueStatus({
+            state: 'error',
+            bundleId: bundleId,
+            lastError: emptyMsg,
+            message: emptyMsg
+          });
+        } else {
+          alert(emptyMsg);
+        }
+        return { ok: false, reason: emptyMsg };
+      }
+
+      var favs = getFavList();
+      var urlGcs = new Set(urls.map(extractGcFromUrl).filter(Boolean));
+      var matchedFavs = favs.filter(function (gc) { return urlGcs.has(gc); });
+      var missingFavs = favs.filter(function (gc) { return !urlGcs.has(gc); });
+
+      var photoSummary = getQueuedPhotosSummary();
+      var matchedPhotoGcs = photoSummary.cacheCodes.filter(function (gc) { return urlGcs.has(gc); });
+
+      var queueOpts = getActiveQueueOptions();
+      var etaSeconds = estimateEtaSeconds(urls.length, queueOpts);
+
+      if (!skipConfirm) {
+        var confirmMsg = 'Załadowano ' + urls.length + ' draftów (szacowany czas: ' + formatEtaLabel(etaSeconds) + ').';
+        if (favs.length > 0) {
+          confirmMsg += '\nPunkty ulubione (FP) dopasowane do kolejki: ' + matchedFavs.length + ' / ' + favs.length + '.';
+          if (missingFavs.length > 0) {
+            confirmMsg += '\nUwaga - brak na liście draftów: ' + missingFavs.join(', ');
+          }
+        }
+        if (photoSummary.totalPhotos > 0) {
+          confirmMsg += '\nZdjęcia z Jeżykk dopasowane do kolejki: ' + matchedPhotoGcs.length + ' / ' + photoSummary.cacheCodes.length + ' keszy (' + photoSummary.totalPhotos + ' zdjęć łącznie).';
+        }
+        if (queueOpts.cooldownEvery > 0 && queueOpts.cooldownSeconds > 0 && urls.length > queueOpts.cooldownEvery) {
+          confirmMsg += '\nTryb dużych paczek: przerwa ' + queueOpts.cooldownSeconds + ' s co ' + queueOpts.cooldownEvery + ' logów' + (queueOpts.skipFailedItems ? ', pomijanie pojedynczych błędów.' : '.');
+        } else if (queueOpts.skipFailedItems) {
+          confirmMsg += '\nPojedyncze błędy skrzynek będą pomijane i raportowane na końcu.';
+        }
+        confirmMsg += '\n\nRozpocząć automatyczne publikowanie po kolei?';
+
+        if (!confirm(confirmMsg)) {
+          return { ok: false, cancelled: true };
+        }
+      }
+
+      if (bundleId) {
+        await gmSetAsync(AUTO_STARTED_BUNDLE_KEY, bundleId);
+        try { GM_setValue(AUTO_STARTED_BUNDLE_KEY, bundleId); } catch (e) {}
+      }
+
+      var firstCode = extractGcFromUrl(urls[0]) || '';
+      GM_setValue(FAV_AWARDED_KEY, []);
+      GM_setValue(FAV_FAILED_KEY, []);
+      GM_setValue(PHOTO_UPLOADED_KEY, []);
+      GM_setValue(PHOTO_FAILED_KEY, []);
+      GM_setValue(FAILED_KEY, []);
+      GM_setValue(ACTIVE_STEP_URL_KEY, '');
+      GM_setValue(LAST_ADVANCE_AT_KEY, Date.now());
+      GM_setValue(QUEUE_TOTAL_KEY, urls.length);
+      GM_setValue(QUEUE_COMPLETED_KEY, 0);
+      GM_setValue(QUEUE_PAUSED_KEY, false);
+      GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
+      GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0);
+      GM_setValue(QUEUE_KEY, urls);
+      GM_setValue(ACTIVE_KEY, true);
+      writeQueueStatus({
+        state: 'running',
+        bundleId: bundleId || readQueueStatusSync().bundleId || '',
+        total: urls.length,
+        completed: 0,
+        failed: 0,
+        failedItems: [],
+        currentCode: firstCode,
+        cooldownUntil: 0,
+        etaSeconds: etaSeconds,
+        lastError: null,
+        message: 'Rozpoczęto publikowanie (' + urls.length + ' draftów)…'
+      });
+      location.assign(urls[0]);
+      return { ok: true, count: urls.length };
+    } finally {
+      isToolbarBusy = false;
+      setToolbarDisabled(false);
+      if (postBtn) {
+        postBtn.textContent = originalText;
+      }
+    }
+  }
+
   async function initDraftsUploadBridge() {
     if (!isDraftsPage() || bridgeAutoUploadStarted) return;
     bridgeAutoUploadStarted = true;
@@ -5359,9 +5510,23 @@
       var favCount = Array.isArray(manifest.favoriteCodes) ? manifest.favoriteCodes.length : 0;
       var photoCount = manifest.totalPhotos || 0;
       var injectedBundleId = await gmGetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
+      var autoStartedBundleId = await gmGetAsync(AUTO_STARTED_BUNDLE_KEY, '');
       var alreadyInjected = Boolean(manifest.bundleId) && injectedBundleId === manifest.bundleId;
+      var alreadyAutoStarted = Boolean(manifest.bundleId) && autoStartedBundleId === manifest.bundleId;
+      var wantsAutoStart = shouldAutoStartQueue(manifest);
 
       if (alreadyInjected) {
+        if (wantsAutoStart && !alreadyAutoStarted && !GM_getValue(ACTIVE_KEY, false)) {
+          setBridgeBannerStatus('Paczka już przesłana — automatyczne uruchamianie kolejki publikacji…');
+          ensureBridgeBannerMounted();
+          await waitForUploadedDraftsRendered(10000);
+          await sleep(350);
+          await startPublishingQueue({
+            skipConfirm: true,
+            bundleId: manifest.bundleId || ''
+          });
+          return;
+        }
         setBridgeBannerStatus(
           (manifest.fileName || 'geocache_visits.txt') +
           ' już przesłany (' + manifest.draftCount + ' draftów · ' + favCount + ' FP · ' + photoCount + ' zdjęć) - gotowe do "Publikuj kolejkę".'
@@ -5449,6 +5614,17 @@
           lastError: null,
           message: readyMsg
         });
+
+        if (wantsAutoStart && !alreadyAutoStarted && !GM_getValue(ACTIVE_KEY, false)) {
+          setBridgeBannerStatus('Wgrano paczkę — uruchamianie kolejki publikacji…');
+          ensureBridgeBannerMounted();
+          await waitForUploadedDraftsRendered(10000);
+          await sleep(350);
+          await startPublishingQueue({
+            skipConfirm: true,
+            bundleId: manifest.bundleId || ''
+          });
+        }
       } else {
         var failMsg = res.reason || 'Nie udało się automatycznie wgrać pliku.';
         setBridgeBannerStatus(failMsg);
@@ -5609,87 +5785,13 @@
     postBtn.textContent = 'Publikuj kolejkę';
     postBtn.title = 'Przewiń listę i opublikuj wszystkie drafty po kolei (razem ze zdjęciami i FP)';
 
-    postBtn.addEventListener('click', async function () {
-      if (isToolbarBusy) return;
-      isToolbarBusy = true;
-      var originalText = postBtn.textContent;
-      setToolbarDisabled(true);
-
-      try {
-        var urls = await scrollAllDraftsIntoView(function (count, step) {
-          postBtn.textContent = 'Przewijanie (' + step + ') - ' + count + '…';
-        });
-
-        if (!urls.length) {
-          alert('Nie znaleziono żadnych draftów do wysłania.');
-          return;
-        }
-
-        var favs = getFavList();
-        var urlGcs = new Set(urls.map(extractGcFromUrl).filter(Boolean));
-        var matchedFavs = favs.filter(function (gc) { return urlGcs.has(gc); });
-        var missingFavs = favs.filter(function (gc) { return !urlGcs.has(gc); });
-
-        var photoSummary = getQueuedPhotosSummary();
-        var matchedPhotoGcs = photoSummary.cacheCodes.filter(function (gc) { return urlGcs.has(gc); });
-
-        var queueOpts = getActiveQueueOptions();
-        var etaSeconds = estimateEtaSeconds(urls.length, queueOpts);
-
-        var confirmMsg = 'Załadowano ' + urls.length + ' draftów (szacowany czas: ' + formatEtaLabel(etaSeconds) + ').';
-        if (favs.length > 0) {
-          confirmMsg += '\nPunkty ulubione (FP) dopasowane do kolejki: ' + matchedFavs.length + ' / ' + favs.length + '.';
-          if (missingFavs.length > 0) {
-            confirmMsg += '\nUwaga - brak na liście draftów: ' + missingFavs.join(', ');
-          }
-        }
-        if (photoSummary.totalPhotos > 0) {
-          confirmMsg += '\nZdjęcia z Jeżykk dopasowane do kolejki: ' + matchedPhotoGcs.length + ' / ' + photoSummary.cacheCodes.length + ' keszy (' + photoSummary.totalPhotos + ' zdjęć łącznie).';
-        }
-        if (queueOpts.cooldownEvery > 0 && queueOpts.cooldownSeconds > 0 && urls.length > queueOpts.cooldownEvery) {
-          confirmMsg += '\nTryb dużych paczek: przerwa ' + queueOpts.cooldownSeconds + ' s co ' + queueOpts.cooldownEvery + ' logów' + (queueOpts.skipFailedItems ? ', pomijanie pojedynczych błędów.' : '.');
-        } else if (queueOpts.skipFailedItems) {
-          confirmMsg += '\nPojedyncze błędy skrzynek będą pomijane i raportowane na końcu.';
-        }
-        confirmMsg += '\n\nRozpocząć automatyczne publikowanie po kolei?';
-
-        if (!confirm(confirmMsg)) {
-          return;
-        }
-
-        var firstCode = extractGcFromUrl(urls[0]) || '';
-        GM_setValue(FAV_AWARDED_KEY, []);
-        GM_setValue(FAV_FAILED_KEY, []);
-        GM_setValue(PHOTO_UPLOADED_KEY, []);
-        GM_setValue(PHOTO_FAILED_KEY, []);
-        GM_setValue(FAILED_KEY, []);
-        GM_setValue(ACTIVE_STEP_URL_KEY, '');
-        GM_setValue(LAST_ADVANCE_AT_KEY, Date.now());
-        GM_setValue(QUEUE_TOTAL_KEY, urls.length);
-        GM_setValue(QUEUE_COMPLETED_KEY, 0);
-        GM_setValue(QUEUE_PAUSED_KEY, false);
-        GM_setValue(QUEUE_CONSECUTIVE_ERRORS_KEY, 0);
-        GM_setValue(QUEUE_COOLDOWN_UNTIL_KEY, 0);
-        GM_setValue(QUEUE_KEY, urls);
-        GM_setValue(ACTIVE_KEY, true);
-        writeQueueStatus({
-          state: 'running',
-          total: urls.length,
-          completed: 0,
-          failed: 0,
-          failedItems: [],
-          currentCode: firstCode,
-          cooldownUntil: 0,
-          etaSeconds: etaSeconds,
-          lastError: null,
-          message: 'Rozpoczęto publikowanie (' + urls.length + ' draftów)…'
-        });
-        location.assign(urls[0]);
-      } finally {
-        isToolbarBusy = false;
-        setToolbarDisabled(false);
-        postBtn.textContent = originalText;
-      }
+    postBtn.addEventListener('click', function () {
+      var manifest = loadManifestSync();
+      startPublishingQueue({
+        skipConfirm: false,
+        postBtn: postBtn,
+        bundleId: (manifest && manifest.bundleId) || ''
+      });
     });
 
     // 4. Przekaż drafty do Jeżykk - przycisk dzielony z wyborem trybu (Blank / Short / Full) zapamiętywanym jak ustawienie

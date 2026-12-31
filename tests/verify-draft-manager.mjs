@@ -420,7 +420,7 @@ async function main() {
 
   // 12. Protokół v4.0: capabilities, push-manifest z replaceExistingDrafts/queueOptions, popup launch, queue-status i control-queue
   const latestReady = app.readyEvents[app.readyEvents.length - 1];
-  for (const cap of ['replace-drafts', 'popup-launch', 'queue-status', 'queue-control', 'marathon-mode']) {
+  for (const cap of ['replace-drafts', 'popup-launch', 'queue-status', 'queue-control', 'marathon-mode', 'auto-publish']) {
     assert.ok(latestReady.capabilities.includes(cap), `Brak capability v4.0: ${cap}`);
   }
 
@@ -435,6 +435,7 @@ async function main() {
   });
   assert.equal(pushRes.ok, true);
   assert.equal(gmStore.get('geodraft_bridge_replace_deleted_v1'), '');
+  assert.equal(gmStore.get('geodraft_bridge_auto_started_v1'), '');
   const savedOpts = JSON.parse(gmStore.get('gc_auto_post_options_v1'));
   assert.equal(savedOpts.skipFailedItems, true);
   assert.equal(savedOpts.cooldownEvery, 40);
@@ -1062,6 +1063,148 @@ async function main() {
     pendingStore.has('geodraft_bridge_manifest_v1'),
     'Ręczne usunięcie starych draftów nie może skasować oczekującej (niewgranej) paczki z Jeżykk'
   );
+
+  // 17. Auto-start publikacji po wgraniu paczki z flagą manifest.autoPublish === true (bez confirm)
+  const autoStore = new Map();
+  autoStore.set(
+    'geodraft_bridge_manifest_v1',
+    JSON.stringify({
+      bundleId: 'b-auto-pub-1',
+      fileName: 'geocache_visits.txt',
+      draftCount: 2,
+      visitsText: 'GC123456789,2026-12-29T10:00Z,Found it,"Auto 1"\nGC987654321,2026-12-29T10:05Z,Found it,"Auto 2"',
+      favoriteCodes: ['GC123456789'],
+      replaceExistingDrafts: false,
+      autoPublish: true
+    })
+  );
+  let autoAlertText = '';
+  let autoUploaded = false;
+  let autoAssignedUrl = '';
+  let autoConfirmCalled = false;
+
+  const autoFileInput = Object.assign(makeEl(), {
+    type: 'file',
+    id: 'fileUpload',
+    className: 'csv-upload visuallyhidden',
+    accept: '.txt',
+    files: null,
+    dispatchEvent(ev) {
+      if (ev.type === 'change') {
+        setTimeout(() => {
+          autoUploaded = true;
+          autoAlertText = 'Your drafts have been uploaded.';
+        }, 30);
+      }
+    }
+  });
+  const composeLinks = [
+    { href: 'https://www.geocaching.com/live/geocache/GC123456789/log/draft/1/compose' },
+    { href: 'https://www.geocaching.com/live/geocache/GC987654321/log/draft/2/compose' }
+  ];
+  const draftItemsWithLinks = composeLinks.map((lnk) =>
+    Object.assign(makeEl(), {
+      querySelector(sel) {
+        return sel.includes('compose') ? lnk : null;
+      }
+    })
+  );
+  const autoDoc = Object.assign({}, gcDoc, {
+    documentElement: Object.assign(makeEl(), { scrollHeight: 500 }),
+    getElementById(id) {
+      if (id === 'alertContainer') return { innerText: autoAlertText, textContent: autoAlertText };
+      if (id === 'draftsHub') return makeEl();
+      if (id === 'Content') return makeEl();
+      return null;
+    },
+    querySelector(sel) {
+      if (sel.includes('#fileUpload') || sel.includes('csv-upload')) return autoFileInput;
+      if (sel === '#draftList') return makeEl();
+      if (sel.includes('drafts-empty')) return autoUploaded ? null : makeEl();
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('draft-item') || sel === 'li.draft-item') return autoUploaded ? draftItemsWithLinks : [];
+      if (sel.includes('compose')) return autoUploaded ? composeLinks : [];
+      return [];
+    }
+  });
+  const autoLocation = Object.assign({}, gcWin.location, {
+    assign(url) {
+      autoAssignedUrl = url;
+    }
+  });
+  const autoWin = Object.assign({}, gcWin, {
+    innerHeight: 900,
+    scrollY: 0,
+    scrollTo() {},
+    location: autoLocation
+  });
+
+  vm.runInNewContext(scriptSource, {
+    console, URL, Map, Set, Promise, JSON, Object, Array, String, Number, Boolean, RegExp, Error, Math,
+    isFinite, parseInt, encodeURIComponent, decodeURIComponent, Date,
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    File: MockFile, Blob: MockFile, DataTransfer: MockDataTransfer, Event: MockEvent,
+    HTMLInputElement: { prototype: {} },
+    MutationObserver: gcWin.MutationObserver,
+    CustomEvent: app.MockCustomEvent,
+    confirm: () => { autoConfirmCalled = true; return false; },
+    alert: () => {},
+    document: autoDoc,
+    window: autoWin,
+    location: autoLocation,
+    unsafeWindow: autoWin,
+    navigator: { userAgent: 'Mozilla/5.0', onLine: true },
+    GM_getValue: (k, fb) => (autoStore.has(k) ? autoStore.get(k) : fb),
+    GM_setValue: (k, v) => autoStore.set(k, v),
+    GM_deleteValue: (k) => autoStore.delete(k),
+    GM_listValues: () => Array.from(autoStore.keys()),
+    GM_openInTab() {}
+  });
+
+  const autoDeadline = Date.now() + 4000;
+  while (Date.now() < autoDeadline && !autoAssignedUrl) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.equal(autoConfirmCalled, false, 'Auto-start z flagą autoPublish nie może pokazywać blokującego confirm()');
+  assert.equal(autoAssignedUrl, composeLinks[0].href, 'Auto-start musi przejść do pierwszego draftu z kolejki');
+  assert.equal(autoStore.get('gc_auto_post_active_v1'), true, 'Auto-start musi aktywować kolejkę');
+  assert.equal(autoStore.get('geodraft_bridge_auto_started_v1'), 'b-auto-pub-1');
+  assert.equal(JSON.parse(autoStore.get('geodraft_bridge_queue_status_v1') || '{}').state, 'running');
+
+  // 18. Zabezpieczenie przed pętlą: ponowne otwarcie /account/drafts po zatrzymaniu kolejki dla tej samej paczki
+  // (AUTO_STARTED_BUNDLE_KEY === bundleId) NIE uruchamia jej drugi raz automatycznie.
+  autoStore.set('gc_auto_post_active_v1', false);
+  let secondAssignedUrl = '';
+  const secondLocation = Object.assign({}, autoLocation, {
+    assign(url) { secondAssignedUrl = url; }
+  });
+  const secondWin = Object.assign({}, autoWin, { location: secondLocation });
+  vm.runInNewContext(scriptSource, {
+    console, URL, Map, Set, Promise, JSON, Object, Array, String, Number, Boolean, RegExp, Error, Math,
+    isFinite, parseInt, encodeURIComponent, decodeURIComponent, Date,
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    File: MockFile, Blob: MockFile, DataTransfer: MockDataTransfer, Event: MockEvent,
+    HTMLInputElement: { prototype: {} },
+    MutationObserver: gcWin.MutationObserver,
+    CustomEvent: app.MockCustomEvent,
+    confirm: () => true,
+    alert: () => {},
+    document: autoDoc,
+    window: secondWin,
+    location: secondLocation,
+    unsafeWindow: secondWin,
+    navigator: { userAgent: 'Mozilla/5.0', onLine: true },
+    GM_getValue: (k, fb) => (autoStore.has(k) ? autoStore.get(k) : fb),
+    GM_setValue: (k, v) => autoStore.set(k, v),
+    GM_deleteValue: (k) => autoStore.delete(k),
+    GM_listValues: () => Array.from(autoStore.keys()),
+    GM_openInTab() {}
+  });
+  await new Promise((r) => setTimeout(r, 350));
+  assert.equal(secondAssignedUrl, '', 'Ta sama paczka nie może wystartować drugi raz po zatrzymaniu kolejki');
+  assert.equal(autoStore.get('gc_auto_post_active_v1'), false);
 
   console.log(`OK — wszystkie testy przeszły (wersja ${headerVersion}).`);
 }
