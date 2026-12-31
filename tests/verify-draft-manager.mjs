@@ -798,6 +798,271 @@ async function main() {
   assert.equal(reloadFinal.state, 'ready-to-publish');
   assert.ok(reloadFinal.message.includes('5 drafts uploaded.'), 'Komunikat po wgraniu nie może zostać pomylony z belką "Your drafts have been deleted."');
 
+  // 15. Regresja race-condition: aktywny MutationObserver podczas wariantu 1A (usuwanie starych draftów
+  // nie może uruchomić checkDraftsEmptiedCleanup() i skasować oczekującej paczki przed injectVisitsFile()).
+  const raceStore = new Map();
+  raceStore.set(
+    'geodraft_bridge_manifest_v1',
+    JSON.stringify({
+      bundleId: 'b-replace-race',
+      fileName: 'geocache_visits.txt',
+      draftCount: 4,
+      visitsText: 'GC123456789,2026-12-29T10:00Z,Found it,"Race test"',
+      favoriteCodes: ['GC123456789'],
+      replaceExistingDrafts: true
+    })
+  );
+  raceStore.set('gc_auto_post_favs_v1', ['GC123456789']);
+
+  const activeObservers = [];
+  class FiringMutationObserver {
+    constructor(cb) {
+      this._cb = cb;
+      this._connected = false;
+    }
+    observe() {
+      this._connected = true;
+      activeObservers.push(this);
+    }
+    disconnect() {
+      this._connected = false;
+    }
+    fire() {
+      if (this._connected) {
+        this._cb([{ type: 'childList', addedNodes: [{}], removedNodes: [{}] }]);
+      }
+    }
+  }
+  function emitDomMutation() {
+    for (const obs of activeObservers) obs.fire();
+  }
+
+  let racePhase = 'old-drafts'; // 'old-drafts' -> 'empty-after-delete' -> 'new-drafts' -> 'empty-after-user-delete'
+  let raceModalVisible = false;
+  let raceAlertText = '';
+  let raceUploadedFiles = null;
+
+  const raceDeleteBtn = Object.assign(makeEl(), {
+    disabled: false,
+    click() {
+      raceModalVisible = true;
+      emitDomMutation();
+    }
+  });
+  const raceConfirmBtn = Object.assign(makeEl(), {
+    disabled: false,
+    className: 'btn btn-danger',
+    textContent: 'Yes, delete 4 drafts',
+    click() {
+      raceModalVisible = false;
+      racePhase = 'empty-after-delete';
+      raceAlertText = 'Your drafts have been deleted.';
+      // Natychmiastowa mutacja DOM jak w prawdziwej przeglądarce — wcześniej kasowała MANIFEST_KEY po 120ms!
+      emitDomMutation();
+    }
+  });
+  const raceModal = Object.assign(makeEl(), {
+    querySelectorAll(sel) {
+      return sel === 'button' ? [cancelBtn, raceConfirmBtn] : [];
+    }
+  });
+  const raceFileInput = Object.assign(makeEl(), {
+    type: 'file',
+    id: 'fileUpload',
+    className: 'csv-upload visuallyhidden',
+    accept: '.txt',
+    files: null,
+    dispatchEvent(ev) {
+      if (ev.type === 'change') {
+        raceUploadedFiles = raceFileInput.files;
+        // Symuluj pojawienie się nowych draftów ZANIM zmieni się stara belka "Your drafts have been deleted."
+        setTimeout(() => {
+          racePhase = 'new-drafts';
+          emitDomMutation();
+        }, 50);
+      }
+    }
+  });
+
+  const raceDoc = Object.assign({}, gcDoc, {
+    getElementById(id) {
+      if (id === 'alertContainer') return { innerText: raceAlertText, textContent: raceAlertText };
+      if (id === 'draftsHub') return makeEl();
+      if (id === 'Content') return makeEl();
+      return null;
+    },
+    querySelector(sel) {
+      if (sel.includes('#fileUpload') || sel.includes('csv-upload')) return raceFileInput;
+      if (sel === '#draftList') return makeEl();
+      if (sel.includes('drafts-empty')) {
+        return racePhase === 'empty-after-delete' || racePhase === 'empty-after-user-delete' ? makeEl() : null;
+      }
+      if (sel.includes('Delete All - Drafts') || sel.includes('.btn-delete')) {
+        return racePhase === 'old-drafts' || racePhase === 'new-drafts' ? raceDeleteBtn : null;
+      }
+      if (sel.includes('.alert-success')) return raceAlertText ? makeEl() : null;
+      if (sel.includes('.alert-danger')) return null;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('draft-item') || sel === 'li.draft-item') {
+        if (racePhase === 'old-drafts') return [makeEl(), makeEl()];
+        if (racePhase === 'new-drafts') return [makeEl(), makeEl(), makeEl(), makeEl()];
+        return [];
+      }
+      if (sel.includes('modal-confirm')) return raceModalVisible ? [raceModal] : [];
+      return [];
+    }
+  });
+
+  const raceWin = Object.assign({}, gcWin, {
+    MutationObserver: FiringMutationObserver
+  });
+
+  vm.runInNewContext(scriptSource, {
+    console, URL, Map, Set, Promise, JSON, Object, Array, String, Number, Boolean, RegExp, Error, Math,
+    isFinite, parseInt, encodeURIComponent, decodeURIComponent, Date,
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    File: MockFile, Blob: MockFile, DataTransfer: MockDataTransfer, Event: MockEvent,
+    HTMLInputElement: { prototype: {} },
+    MutationObserver: FiringMutationObserver,
+    CustomEvent: app.MockCustomEvent,
+    document: raceDoc,
+    window: raceWin,
+    location: raceWin.location,
+    unsafeWindow: raceWin,
+    navigator: { userAgent: 'Mozilla/5.0', onLine: true },
+    GM_getValue: (k, fb) => (raceStore.has(k) ? raceStore.get(k) : fb),
+    GM_setValue: (k, v) => raceStore.set(k, v),
+    GM_deleteValue: (k) => raceStore.delete(k),
+    GM_listValues: () => Array.from(raceStore.keys()),
+    GM_openInTab() {}
+  });
+
+  const raceDeadline = Date.now() + 5000;
+  while (Date.now() < raceDeadline) {
+    const st = JSON.parse(raceStore.get('geodraft_bridge_queue_status_v1') || '{}');
+    if (st.state === 'ready-to-publish' || st.state === 'error') break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const raceFinalStatus = JSON.parse(raceStore.get('geodraft_bridge_queue_status_v1') || '{}');
+  assert.equal(
+    raceFinalStatus.state,
+    'ready-to-publish',
+    `Aktywny MutationObserver podczas wariantu 1A nie może skasować paczki (otrzymano: ${raceFinalStatus.state} / ${raceFinalStatus.message})`
+  );
+  assert.ok(raceUploadedFiles && raceUploadedFiles.length === 1, 'Plik .txt musi zostać wgrany mimo aktywnego MutationObservera');
+  assert.ok(raceStore.has('geodraft_bridge_manifest_v1'), 'Manifest musi pozostać w pamięci po wgraniu');
+  assert.deepEqual(Array.from(raceStore.get('gc_auto_post_favs_v1') || []), ['GC123456789'], 'Lista FP musi przetrwać czyszczenie starych draftów');
+  assert.equal(
+    raceFinalStatus.message.includes('Your drafts have been deleted.'),
+    false,
+    'Stara belka po usuwaniu nie może zostać zgłoszona jako komunikat po wgraniu nowej paczki'
+  );
+
+  // Po wgraniu nowych draftów wyemituj mutację (ustawia hadDraftItemsOnPage = true), a następnie symuluj ręczne wyczyszczenie listy przez użytkownika
+  emitDomMutation();
+  await new Promise((r) => setTimeout(r, 180));
+  assert.ok(raceStore.has('geodraft_bridge_manifest_v1'), 'Manifest musi być zachowany dopóki nowe drafty są na liście');
+
+  racePhase = 'empty-after-user-delete';
+  emitDomMutation();
+  const cleanupDeadline = Date.now() + 1500;
+  while (Date.now() < cleanupDeadline && raceStore.has('geodraft_bridge_manifest_v1')) {
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  assert.equal(
+    raceStore.has('geodraft_bridge_manifest_v1'),
+    false,
+    'Po ręcznym usunięciu już wgranych draftów checkDraftsEmptiedCleanup() powinno wyczyścić paczkę'
+  );
+
+  // 16. Jeśli wariant 1A nie zdołał potwierdzić modala (bridgeAutoUploadInProgress = false),
+  // a użytkownik ręcznie usunął stare drafty przed wgraniem paczki, niewgrany manifest musi przetrwać.
+  const pendingStore = new Map();
+  pendingStore.set(
+    'geodraft_bridge_manifest_v1',
+    JSON.stringify({
+      bundleId: 'b-pending-manual-delete',
+      fileName: 'geocache_visits.txt',
+      draftCount: 3,
+      visitsText: 'GC123456789,2026-12-29T10:00Z,Found it,"Pending"',
+      favoriteCodes: ['GC123456789'],
+      replaceExistingDrafts: true
+    })
+  );
+  // Symuluj że pierwsza próba usuwania już była (więc autoDeleteExistingDraftsIfNeeded zwróci błąd i zakończy initDraftsUploadBridge)
+  pendingStore.set('geodraft_bridge_replace_deleted_v1', 'b-pending-manual-delete');
+
+  const pendingObservers = [];
+  class PendingMutationObserver {
+    constructor(cb) { this._cb = cb; this._connected = false; }
+    observe() { this._connected = true; pendingObservers.push(this); }
+    disconnect() { this._connected = false; }
+    fire() { if (this._connected) this._cb([{ type: 'childList', addedNodes: [{}], removedNodes: [{}] }]); }
+  }
+  let pendingCleared = false;
+  const pendingDoc = Object.assign({}, gcDoc, {
+    getElementById(id) {
+      if (id === 'alertContainer') return { innerText: pendingCleared ? 'Your drafts have been deleted.' : '', textContent: '' };
+      if (id === 'draftsHub') return makeEl();
+      if (id === 'Content') return makeEl();
+      return null;
+    },
+    querySelector(sel) {
+      if (sel.includes('#fileUpload') || sel.includes('csv-upload')) return raceFileInput;
+      if (sel === '#draftList') return makeEl();
+      if (sel.includes('drafts-empty')) return pendingCleared ? makeEl() : null;
+      if (sel.includes('Delete All - Drafts') || sel.includes('.btn-delete')) return pendingCleared ? null : Object.assign(makeEl(), { disabled: false, click() {} });
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('draft-item') || sel === 'li.draft-item') return pendingCleared ? [] : [makeEl()];
+      return [];
+    }
+  });
+  const pendingWin = Object.assign({}, gcWin, { MutationObserver: PendingMutationObserver });
+
+  vm.runInNewContext(scriptSource, {
+    console, URL, Map, Set, Promise, JSON, Object, Array, String, Number, Boolean, RegExp, Error, Math,
+    isFinite, parseInt, encodeURIComponent, decodeURIComponent, Date,
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    File: MockFile, Blob: MockFile, DataTransfer: MockDataTransfer, Event: MockEvent,
+    HTMLInputElement: { prototype: {} },
+    MutationObserver: PendingMutationObserver,
+    CustomEvent: app.MockCustomEvent,
+    document: pendingDoc,
+    window: pendingWin,
+    location: pendingWin.location,
+    unsafeWindow: pendingWin,
+    navigator: { userAgent: 'Mozilla/5.0', onLine: true },
+    GM_getValue: (k, fb) => (pendingStore.has(k) ? pendingStore.get(k) : fb),
+    GM_setValue: (k, v) => pendingStore.set(k, v),
+    GM_deleteValue: (k) => pendingStore.delete(k),
+    GM_listValues: () => Array.from(pendingStore.keys()),
+    GM_openInTab() {}
+  });
+
+  // Poczekaj aż initDraftsUploadBridge zakończy się z błędem (bridgeUploadBusyCount == 0)
+  const errDeadline = Date.now() + 2000;
+  while (Date.now() < errDeadline) {
+    const st = JSON.parse(pendingStore.get('geodraft_bridge_queue_status_v1') || '{}');
+    if (st.state === 'error') break;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  assert.equal(JSON.parse(pendingStore.get('geodraft_bridge_queue_status_v1') || '{}').state, 'error');
+
+  // Teraz użytkownik ręcznie usuwa stare drafty — niewgrany manifest musi pozostać w pamięci do kliknięcia "Wgraj plik .txt ponownie"
+  for (const obs of pendingObservers) obs.fire();
+  await new Promise((r) => setTimeout(r, 160));
+  pendingCleared = true;
+  for (const obs of pendingObservers) obs.fire();
+  await new Promise((r) => setTimeout(r, 250));
+  assert.ok(
+    pendingStore.has('geodraft_bridge_manifest_v1'),
+    'Ręczne usunięcie starych draftów nie może skasować oczekującej (niewgranej) paczki z Jeżykk'
+  );
+
   console.log(`OK — wszystkie testy przeszły (wersja ${headerVersion}).`);
 }
 

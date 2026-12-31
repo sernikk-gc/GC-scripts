@@ -1384,6 +1384,7 @@
           await gmSetAsync(REPLACE_DELETED_BUNDLE_KEY, '');
           await gmSetAsync(QUEUE_OPTIONS_KEY, JSON.stringify(normalizedQueueOpts));
           try {
+            GM_setValue(VISITS_INJECTED_BUNDLE_KEY, '');
             GM_setValue(REPLACE_DELETED_BUNDLE_KEY, '');
             GM_setValue(QUEUE_OPTIONS_KEY, JSON.stringify(normalizedQueueOpts));
           } catch (e) {
@@ -1671,11 +1672,16 @@
   var bridgeBannerStatusText = '';
   var bridgeBannerDismissed = false;
   var bridgeAutoUploadStarted = false;
+  var bridgeUploadBusyCount = 0;
   var activeManifestCache = null;
   var activeFavsCache = null;
   var hadDraftItemsOnPage = false;
   var isAutoClearingEmpty = false;
   var studioWindowRef = null;
+
+  function isBridgeUploadBusy() {
+    return bridgeUploadBusyCount > 0;
+  }
 
   function randInt(min, max) {
     return Math.floor(Math.random() * (max - min + 1)) + min;
@@ -1868,7 +1874,10 @@
     await gmDeleteAsync(PHOTO_DONE_CODES_KEY);
     await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
     await gmSetAsync(REPLACE_DELETED_BUNDLE_KEY, '');
-    try { GM_setValue(REPLACE_DELETED_BUNDLE_KEY, ''); } catch (e) {}
+    try {
+      GM_setValue(VISITS_INJECTED_BUNDLE_KEY, '');
+      GM_setValue(REPLACE_DELETED_BUNDLE_KEY, '');
+    } catch (e) {}
     await gmSetAsync(FAVS_KEY, []);
     await gmSetAsync(FAV_AWARDED_KEY, []);
     await gmSetAsync(FAV_FAILED_KEY, []);
@@ -1988,11 +1997,11 @@
         var addedDrafts = currentCount > prevDraftCount ? (currentCount - prevDraftCount) : 0;
 
         if (hasNewAlert || (addedDrafts > 0 && elapsed > 600)) {
-          finish({ alertText: alertText, addedDrafts: addedDrafts, timedOut: false });
+          finish({ alertText: hasNewAlert ? alertText : '', addedDrafts: addedDrafts, timedOut: false });
           return;
         }
         if (elapsed >= (timeoutMs || 9000)) {
-          finish({ alertText: alertText, addedDrafts: addedDrafts, timedOut: true });
+          finish({ alertText: hasNewAlert ? alertText : '', addedDrafts: addedDrafts, timedOut: true });
         }
       }
 
@@ -2118,37 +2127,46 @@
   }
 
   async function injectVisitsFile() {
-    var manifest = await loadManifestAsync();
-    if (!manifest || !manifest.visitsText) {
-      return { ok: false, reason: 'Brak oczekujacej paczki z Jezykk.' };
+    bridgeUploadBusyCount += 1;
+    try {
+      var manifest = await loadManifestAsync();
+      if (!manifest || !manifest.visitsText) {
+        return { ok: false, reason: 'Brak oczekujacej paczki z Jezykk.' };
+      }
+      var input = await waitForVisitsFileInput(5000);
+      if (!input) {
+        return { ok: false, reason: 'Nie znaleziono pola input#fileUpload na stronie draftow.' };
+      }
+
+      var prevDraftCount = queryAllFirst(SELECTORS.draftItem).length;
+      if (prevDraftCount === 0) {
+        hadDraftItemsOnPage = false;
+      }
+      var prevAlertText = getAlertContainerText();
+
+      var file = createTextFile(manifest.visitsText, manifest.fileName || 'geocache_visits.txt');
+      setInputFiles(input, [file]);
+
+      if (manifest.bundleId) {
+        await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, manifest.bundleId);
+        try { GM_setValue(VISITS_INJECTED_BUNDLE_KEY, manifest.bundleId); } catch (e) {}
+      }
+
+      // Geocaching.com na /account/drafts automatycznie wysyla plik AJAX-em po zdarzeniu change na #fileUpload
+      var feedbackTimeoutMs = Math.max(12000, Math.min(35000, (Number(manifest.draftCount) || 0) * 65));
+      var feedback = await waitForDraftsUploadFeedback(prevDraftCount, prevAlertText, feedbackTimeoutMs);
+
+      return {
+        ok: true,
+        fileName: file.name,
+        draftCount: manifest.draftCount,
+        alertText: feedback.alertText,
+        addedDrafts: feedback.addedDrafts,
+        timedOut: feedback.timedOut
+      };
+    } finally {
+      bridgeUploadBusyCount = Math.max(0, bridgeUploadBusyCount - 1);
     }
-    var input = await waitForVisitsFileInput(5000);
-    if (!input) {
-      return { ok: false, reason: 'Nie znaleziono pola input#fileUpload na stronie draftow.' };
-    }
-
-    var prevDraftCount = queryAllFirst(SELECTORS.draftItem).length;
-    var prevAlertText = getAlertContainerText();
-
-    var file = createTextFile(manifest.visitsText, manifest.fileName || 'geocache_visits.txt');
-    setInputFiles(input, [file]);
-
-    if (manifest.bundleId) {
-      await gmSetAsync(VISITS_INJECTED_BUNDLE_KEY, manifest.bundleId);
-    }
-
-    // Geocaching.com na /account/drafts automatycznie wysyla plik AJAX-em po zdarzeniu change na #fileUpload
-    var feedbackTimeoutMs = Math.max(12000, Math.min(35000, (Number(manifest.draftCount) || 0) * 65));
-    var feedback = await waitForDraftsUploadFeedback(prevDraftCount, prevAlertText, feedbackTimeoutMs);
-
-    return {
-      ok: true,
-      fileName: file.name,
-      draftCount: manifest.draftCount,
-      alertText: feedback.alertText,
-      addedDrafts: feedback.addedDrafts,
-      timedOut: feedback.timedOut
-    };
   }
 
   function recordPhotoUploaded(gcCode, count) {
@@ -5148,7 +5166,7 @@
     if (emptyEl) return true;
     var heading = document.querySelector('#draftsHeadingContiner h1');
     if (heading && queryAllFirst(SELECTORS.draftItem).length === 0 && !findNativeDeleteAllButton()) {
-      return Boolean(document.querySelector('#draftList ul, #draftList .callout'));
+      return Boolean(document.querySelector('#draftList .callout'));
     }
     return false;
   }
@@ -5309,6 +5327,7 @@
       try { GM_setValue(REPLACE_DELETED_BUNDLE_KEY, manifest.bundleId); } catch (e) {}
     }
 
+    hadDraftItemsOnPage = false;
     await sleep(180);
     confirmBtn.click();
 
@@ -5318,6 +5337,7 @@
       return clearRes;
     }
 
+    hadDraftItemsOnPage = false;
     // Krótka pauza na stabilizację DOM po belce "Your drafts have been deleted."
     await sleep(450);
     return { ok: true, deleted: true, alertText: clearRes.alertText || '' };
@@ -5326,110 +5346,123 @@
   async function initDraftsUploadBridge() {
     if (!isDraftsPage() || bridgeAutoUploadStarted) return;
     bridgeAutoUploadStarted = true;
-    injectStyles();
+    bridgeUploadBusyCount += 1;
+    try {
+      injectStyles();
 
-    var manifest = await loadManifestAsync();
-    if (!manifest || !manifest.visitsText) return;
+      var manifest = await loadManifestAsync();
+      if (!manifest || !manifest.visitsText) return;
 
-    await syncFavsFromManifestIfNeeded(manifest);
-    updatePhotosButtonAppearance(document.getElementById('gc-photos-status-btn'));
+      await syncFavsFromManifestIfNeeded(manifest);
+      updatePhotosButtonAppearance(document.getElementById('gc-photos-status-btn'));
 
-    var favCount = Array.isArray(manifest.favoriteCodes) ? manifest.favoriteCodes.length : 0;
-    var photoCount = manifest.totalPhotos || 0;
-    var injectedBundleId = await gmGetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
-    var alreadyInjected = Boolean(manifest.bundleId) && injectedBundleId === manifest.bundleId;
+      var favCount = Array.isArray(manifest.favoriteCodes) ? manifest.favoriteCodes.length : 0;
+      var photoCount = manifest.totalPhotos || 0;
+      var injectedBundleId = await gmGetAsync(VISITS_INJECTED_BUNDLE_KEY, '');
+      var alreadyInjected = Boolean(manifest.bundleId) && injectedBundleId === manifest.bundleId;
 
-    if (alreadyInjected) {
+      if (alreadyInjected) {
+        setBridgeBannerStatus(
+          (manifest.fileName || 'geocache_visits.txt') +
+          ' już przesłany (' + manifest.draftCount + ' draftów · ' + favCount + ' FP · ' + photoCount + ' zdjęć) - gotowe do "Publikuj kolejkę".'
+        );
+        ensureBridgeBannerMounted();
+        return;
+      }
+
       setBridgeBannerStatus(
         (manifest.fileName || 'geocache_visits.txt') +
-        ' już przesłany (' + manifest.draftCount + ' draftów · ' + favCount + ' FP · ' + photoCount + ' zdjęć) - gotowe do "Publikuj kolejkę".'
+        ' · ' + manifest.draftCount + ' draftów · ' + favCount + ' FP · ' + photoCount + ' zdjęć - oczekiwanie na załadowanie strony draftów…'
       );
       ensureBridgeBannerMounted();
-      return;
-    }
 
-    setBridgeBannerStatus(
-      (manifest.fileName || 'geocache_visits.txt') +
-      ' · ' + manifest.draftCount + ' draftów · ' + favCount + ' FP · ' + photoCount + ' zdjęć - oczekiwanie na załadowanie strony draftów…'
-    );
-    ensureBridgeBannerMounted();
-
-    // Czekamy aż Backbone wyrenderuje #draftsHub z ukrytym input#fileUpload.csv-upload
-    var input = await waitForVisitsFileInput(12000);
-    if (!input) {
-      setBridgeBannerStatus(
-        'Nie wykryto pola #fileUpload na stronie - kliknij "Wgraj plik .txt ponownie", gdy lista draftów się załaduje.'
-      );
-      ensureBridgeBannerMounted();
-      writeQueueStatus({
-        state: 'error',
-        bundleId: manifest.bundleId || '',
-        message: 'Nie wykryto pola wgrywania draftów na Geocaching.com.'
-      });
-      return;
-    }
-
-    // Wariant 1A: automatyczne usunięcie starych draftów przed wgraniem nowej paczki
-    if (manifest.replaceExistingDrafts) {
-      var delRes = await autoDeleteExistingDraftsIfNeeded(manifest);
-      if (!delRes.ok) {
-        setBridgeBannerStatus(delRes.reason || 'Nie udało się automatycznie usunąć starych draftów.');
+      // Czekamy aż Backbone wyrenderuje #draftsHub z ukrytym input#fileUpload.csv-upload
+      var input = await waitForVisitsFileInput(12000);
+      if (!input) {
+        setBridgeBannerStatus(
+          'Nie wykryto pola #fileUpload na stronie - kliknij "Wgraj plik .txt ponownie", gdy lista draftów się załaduje.'
+        );
         ensureBridgeBannerMounted();
         writeQueueStatus({
           state: 'error',
           bundleId: manifest.bundleId || '',
-          lastError: delRes.reason || 'Błąd usuwania starych draftów.',
-          message: delRes.reason || 'Nie udało się automatycznie usunąć starych draftów.'
+          message: 'Nie wykryto pola wgrywania draftów na Geocaching.com.'
         });
         return;
       }
-      // Po in-place usunięciu upewnij się, że #fileUpload nadal jest podpięty w świeżym DOM
-      input = await waitForVisitsFileInput(8000);
-      if (!input) {
-        setBridgeBannerStatus('Usunięto stare drafty, ale nie znaleziono pola #fileUpload — kliknij "Wgraj plik .txt ponownie".');
-        ensureBridgeBannerMounted();
-        return;
+
+      // Wariant 1A: automatyczne usunięcie starych draftów przed wgraniem nowej paczki
+      if (manifest.replaceExistingDrafts) {
+        var delRes = await autoDeleteExistingDraftsIfNeeded(manifest);
+        if (!delRes.ok) {
+          setBridgeBannerStatus(delRes.reason || 'Nie udało się automatycznie usunąć starych draftów.');
+          ensureBridgeBannerMounted();
+          writeQueueStatus({
+            state: 'error',
+            bundleId: manifest.bundleId || '',
+            lastError: delRes.reason || 'Błąd usuwania starych draftów.',
+            message: delRes.reason || 'Nie udało się automatycznie usunąć starych draftów.'
+          });
+          return;
+        }
+        // Po in-place usunięciu upewnij się, że #fileUpload nadal jest podpięty w świeżym DOM
+        input = await waitForVisitsFileInput(8000);
+        if (!input) {
+          var missingInputAfterDelMsg =
+            'Usunięto stare drafty, ale nie znaleziono pola #fileUpload — kliknij "Wgraj plik .txt ponownie".';
+          setBridgeBannerStatus(missingInputAfterDelMsg);
+          ensureBridgeBannerMounted();
+          writeQueueStatus({
+            state: 'error',
+            bundleId: manifest.bundleId || '',
+            lastError: missingInputAfterDelMsg,
+            message: missingInputAfterDelMsg
+          });
+          return;
+        }
       }
-    }
 
-    // Krótka pauza na zakończenie podpinania listenerów Backbone po renderze
-    await sleep(350);
-    setBridgeBannerStatus('Automatyczne wgrywanie ' + (manifest.fileName || 'geocache_visits.txt') + ' do Geocaching.com…');
-    ensureBridgeBannerMounted();
-    writeQueueStatus({
-      state: 'uploading',
-      bundleId: manifest.bundleId || '',
-      total: Number(manifest.draftCount) || 0,
-      completed: 0,
-      failed: 0,
-      message: 'Wgrywanie ' + (manifest.fileName || 'geocache_visits.txt') + ' na Geocaching.com…'
-    });
-
-    var res = await injectVisitsFile();
-    if (res.ok) {
-      var readyMsg = formatUploadResultMessage(res, manifest);
-      setBridgeBannerStatus(readyMsg);
+      // Krótka pauza na zakończenie podpinania listenerów Backbone po renderze
+      await sleep(350);
+      setBridgeBannerStatus('Automatyczne wgrywanie ' + (manifest.fileName || 'geocache_visits.txt') + ' do Geocaching.com…');
+      ensureBridgeBannerMounted();
       writeQueueStatus({
-        state: 'ready-to-publish',
+        state: 'uploading',
         bundleId: manifest.bundleId || '',
-        total: Number(manifest.draftCount) || res.addedDrafts || 0,
+        total: Number(manifest.draftCount) || 0,
         completed: 0,
         failed: 0,
-        failedItems: [],
-        lastError: null,
-        message: readyMsg
+        message: 'Wgrywanie ' + (manifest.fileName || 'geocache_visits.txt') + ' na Geocaching.com…'
       });
-    } else {
-      var failMsg = res.reason || 'Nie udało się automatycznie wgrać pliku.';
-      setBridgeBannerStatus(failMsg);
-      writeQueueStatus({
-        state: 'error',
-        bundleId: manifest.bundleId || '',
-        lastError: failMsg,
-        message: failMsg
-      });
+
+      var res = await injectVisitsFile();
+      if (res.ok) {
+        var readyMsg = formatUploadResultMessage(res, manifest);
+        setBridgeBannerStatus(readyMsg);
+        writeQueueStatus({
+          state: 'ready-to-publish',
+          bundleId: manifest.bundleId || '',
+          total: Number(manifest.draftCount) || res.addedDrafts || 0,
+          completed: 0,
+          failed: 0,
+          failedItems: [],
+          lastError: null,
+          message: readyMsg
+        });
+      } else {
+        var failMsg = res.reason || 'Nie udało się automatycznie wgrać pliku.';
+        setBridgeBannerStatus(failMsg);
+        writeQueueStatus({
+          state: 'error',
+          bundleId: manifest.bundleId || '',
+          lastError: failMsg,
+          message: failMsg
+        });
+      }
+      ensureBridgeBannerMounted();
+    } finally {
+      bridgeUploadBusyCount = Math.max(0, bridgeUploadBusyCount - 1);
     }
-    ensureBridgeBannerMounted();
   }
 
   // --- SEKCJA 4: PASEK PRZYCISKÓW NA /account/drafts (ODPORNY NA RE-RENDER) ---
@@ -6094,7 +6127,7 @@
   }
 
   function checkDraftsEmptiedCleanup() {
-    if (!isDraftsPage() || GM_getValue(ACTIVE_KEY, false)) return;
+    if (!isDraftsPage() || GM_getValue(ACTIVE_KEY, false) || isBridgeUploadBusy()) return;
     var itemsCount = queryAllFirst(SELECTORS.draftItem).length;
     if (itemsCount > 0) {
       hadDraftItemsOnPage = true;
@@ -6103,13 +6136,40 @@
 
     var isEmptyVisible = Boolean(document.querySelector('#draftList .drafts-empty'));
     if (hadDraftItemsOnPage && isEmptyVisible && !isAutoClearingEmpty) {
+      // Nie czyść paczki, jeśli w pamięci czeka jeszcze niewgrany manifest z Jeżykk
+      // (np. wariant 1A usuwa stare drafty przed wgraniem nowej paczki albo użytkownik
+      // ręcznie wyczyścił stare drafty przed kliknięciem "Wgraj plik .txt ponownie").
+      var syncManifest = loadManifestSync();
+      if (syncManifest && syncManifest.visitsText) {
+        var syncInjectedId = GM_getValue(VISITS_INJECTED_BUNDLE_KEY, '');
+        if (!syncManifest.bundleId || syncInjectedId !== syncManifest.bundleId) {
+          hadDraftItemsOnPage = false;
+          return;
+        }
+      }
+
       hadDraftItemsOnPage = false;
       isAutoClearingEmpty = true;
-      bridgeBannerDismissed = true;
-      clearBridgeBundle().then(function () {
-        var banner = document.getElementById('gc-bridge-upload-banner');
-        if (banner) banner.remove();
-        isAutoClearingEmpty = false;
+      Promise.all([
+        loadManifestAsync(),
+        gmGetAsync(VISITS_INJECTED_BUNDLE_KEY, '')
+      ]).then(function (results) {
+        var manifest = results[0];
+        var injectedId = results[1];
+        if (isBridgeUploadBusy()) {
+          isAutoClearingEmpty = false;
+          return;
+        }
+        if (manifest && manifest.visitsText && (!manifest.bundleId || injectedId !== manifest.bundleId)) {
+          isAutoClearingEmpty = false;
+          return;
+        }
+        bridgeBannerDismissed = true;
+        return clearBridgeBundle().then(function () {
+          var banner = document.getElementById('gc-bridge-upload-banner');
+          if (banner) banner.remove();
+          isAutoClearingEmpty = false;
+        });
       }).catch(function () {
         isAutoClearingEmpty = false;
       });
